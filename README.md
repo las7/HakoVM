@@ -1,5 +1,5 @@
 <p align="center">
-  <h1 align="center">hako</h1>
+  <h1 align="center">HakoVM</h1>
 </p>
 
 <p align="center">
@@ -7,8 +7,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/las7/hako/actions"><img src="https://github.com/las7/hako/actions/workflows/build.yml/badge.svg" alt="Build"></a>
-  <a href="https://github.com/las7/hako/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License"></a>
+  <a href="https://github.com/las7/hakovm/actions"><img src="https://github.com/las7/hakovm/actions/workflows/build.yml/badge.svg" alt="Build"></a>
+  <a href="https://github.com/las7/hakovm/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License"></a>
   <img src="https://img.shields.io/badge/platform-macOS%2026%20%7C%20Apple%20Silicon-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/swift-6.0-orange" alt="Swift">
 </p>
@@ -22,21 +22,21 @@ commands in it at ~10 ms each, throw it away. No daemon, no Docker, no root.
 The guest has no network card unless you give it one.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/las7/hako/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/las7/hakovm/main/install.sh | sh
 hako run --mount $PWD:/work --cwd /work -- python3 -c 'print("hello from a VM")'
 ```
 
 ```
 $ hako bench
-rootfs prepare : 42 ms
-boot to init   : 310 ms
-exec p50/p90   : 11 / 12 ms  (n=20)
-stop           : 8 ms
+rootfs prepare : 1 ms
+boot to init   : 240 ms
+exec p50/p90   : 8 / 12 ms  (n=20)
+stop           : 10 ms
 ```
 
 | Fresh env → first command | Exec in running env | Isolation layer RSS |
 |---|---|---|
-| **~360 ms** (Docker: ~200, Apple `container`: ~900, Lima: 12 s) | **8 ms** (Lima: 48, Docker: 75, Apple: 93) | **~20 MB** per VM (Docker Desktop: ~430) |
+| **~300 ms** (Docker: ~200, Apple `container`: ~900, Lima: 12 s) | **8 ms** (Lima: 48, Docker: 75, Apple: 93) | **~20 MB** per VM (Docker Desktop: ~430) |
 
 Full numbers and caveats in [docs/comparison.md](docs/comparison.md).
 
@@ -46,7 +46,7 @@ Firecracker needs KVM, so it does not run on a Mac. Docker Desktop, OrbStack
 and Lima give you one big shared VM. Apple's `container` CLI is close, but it
 is a general container tool with a daemon and a network stack you may not want.
 
-hako is a thin Swift runtime on Apple's open-source
+HakoVM is a thin Swift runtime on Apple's open-source
 [Containerization](https://github.com/apple/containerization) framework, shaped
 for one job: giving an AI agent a disposable machine it cannot escape from.
 
@@ -66,7 +66,7 @@ for one job: giving an AI agent a disposable machine it cannot escape from.
 - **Shares host directories** into the guest with virtiofs, read-write.
 - **No NIC by default.** Loopback only. Host access is exactly the mounts you declare.
   `--network` opts one run into a NAT interface.
-- **No daemon, no root.** One signed binary. Images cache under `~/hako/store`.
+- **No daemon, no root.** One signed binary. Images cache under `~/.hako/store`.
 - **Claude Code hook** that routes every Bash call into a VM with only the project mounted.
 
 ## Using it for AI work
@@ -79,26 +79,26 @@ hako run --image python:3.12-alpine --mount ./out:/work --cwd /work -- python3 /
 echo "exit=$?"; cat out/result.json
 ```
 
-**Dependencies.** The guest is offline by default, so install once with
-`--network` into a mounted directory, then every later run reuses it offline:
+**Dependencies.** The guest is offline by default. Install once with
+`--network` and commit the result; every later run boots a copy-on-write
+clone of it, offline, in about a second:
 
 ```bash
-hako run --network --image python:3.12-alpine --mount ./venv:/venv --mount ~/.cache/pip:/root/.cache/pip \
-  -- /bin/sh -c 'python3 -m venv /venv && /venv/bin/pip install requests rich'
-hako run --image python:3.12-alpine --mount ./venv:/venv --mount .:/work --cwd /work -- /venv/bin/python main.py
+hako run --network --image python:3.12-alpine --commit py-deps -- pip install numpy pandas requests
+hako run --from py-deps --mount .:/work --cwd /work -- python3 analysis.py
 ```
 
-Same pattern works for `npm` with `node_modules`, `cargo` with `target`, `apk`
-with a mounted overlay. Baking deps into an image and pointing `--image` at it
-also works with any registry. Commit/fork of a prepared rootfs is on the
-[roadmap](docs/roadmap.md) so this becomes one command.
+Commits layer (`--from py-deps --commit py-deps-ml`), and ten agents booting
+from one commit each get their own clone. Mounting a host `venv` or
+`node_modules` works too, and so does any image from a registry. See
+[docs/dependencies.md](docs/dependencies.md) for when to use which.
 
 **Claude Code.** Put every Bash call the agent makes inside a VM. Add to
 `.claude/settings.json`:
 
 ```json
 {"hooks": {"PreToolUse": [{"matcher": "Bash",
-  "hooks": [{"type": "command", "command": "python3 ~/hako/hooks/claude-code-bash.py"}]}]}}
+  "hooks": [{"type": "command", "command": "python3 ~/hakovm/hooks/claude-code-bash.py"}]}]}}
 ```
 
 The project directory is mounted at the same path, so the agent's relative and
@@ -119,6 +119,10 @@ hako run [opts] -- <cmd...>                # fresh VM, run one command, destroy
 hako run --image python:3.12-alpine -- ... # any OCI image; short names resolve like Docker
 hako run --mount /host/dir:/work -- ...    # share a directory (repeatable)
 hako run --network -- ...                  # give this run a NAT interface
+hako run --commit NAME -- ...             # save the rootfs after the command exits 0
+hako run --from NAME -- ...               # boot a clone of a commit
+hako commit ls | hako commit rm NAME      # manage commits
+hako run --lean -- ...                    # minimal guest mounts, no VM overhead: ~30 ms faster
 hako run --cpus 1 --memory 256 -- ...      # size the VM
 hako run --kernel-arg quiet -- ...         # extra kernel command line
 hako bench [--execs N]                     # boot / exec / stop timings
@@ -129,17 +133,17 @@ hako bench [--execs N]                     # boot / exec / stop timings
 Apple Silicon and macOS 26 or later. No sudo, no developer account.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/las7/hako/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/las7/hakovm/main/install.sh | sh
 ```
 
 That drops `hako` in `~/.local/bin` and runs `hako setup`, which downloads a
-Linux kernel from the Kata Containers project and caches Apple's guest init
-plus alpine. About 300 MB of downloads, once.
+28 MB Linux kernel built from Apple's Containerization config and caches
+Apple's guest init plus alpine. Everything lives under `~/.hako`.
 
 From source, with Xcode 26:
 
 ```bash
-git clone https://github.com/las7/hako && cd microvm
+git clone https://github.com/las7/hakovm && cd hakovm
 make install          # build, sign with the virtualization entitlement, copy to ~/.local/bin
 hako setup
 ```
@@ -160,6 +164,8 @@ See the [roadmap](docs/roadmap.md) for order and status.
 |---|---|
 | Architecture | [docs/architecture.md](docs/architecture.md) |
 | Design for AI workloads | [docs/design.md](docs/design.md) |
+| Dependencies: commit, mounts, images | [docs/dependencies.md](docs/dependencies.md) |
+| vs Docker, Apple container, Lima | [docs/comparison.md](docs/comparison.md) |
 | Performance and tuning | [docs/performance.md](docs/performance.md) |
 | Roadmap | [docs/roadmap.md](docs/roadmap.md) |
 | Contributing | [CONTRIBUTING.md](CONTRIBUTING.md) |

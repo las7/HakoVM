@@ -1,4 +1,4 @@
-# How hako compares on macOS
+# How HakoVM compares on macOS
 
 Every option for isolating code on a Mac makes a different trade between
 boundary strength, startup time, and how much machinery you carry around.
@@ -15,7 +15,7 @@ environment." This is the number that matters for disposable sandboxes.
 | bare process | none | 18 18 17 17 17 |
 | `sandbox-exec` | macOS seatbelt, same kernel | 30 28 29 27 23 |
 | Docker Desktop `run --rm` | Linux namespaces in one shared VM | 330 188 206 194 208 |
-| **hako** `hako run` | **new VM, own kernel** | 483 357 409 358 362 |
+| **HakoVM** `hako run` | **new VM, own kernel** | 483 357 409 358 362 |
 | Apple `container run --rm` | new VM, own kernel | 1251 885 935 942 862 |
 | Lima `limactl start` | new VM, full distro | 12,110 |
 
@@ -83,6 +83,6 @@ which the general tools are trying to be.
 ## Reproduce
 
 ```bash
-git clone https://github.com/las7/hako && cd hako && make build
+git clone https://github.com/las7/hakovm && cd hakovm && make build
 bash scripts/isobench.sh      # needs docker, container, lima on PATH for those rows
 ```

@@ -1,6 +1,7 @@
 import ArgumentParser
 import Containerization
 import ContainerizationOCI
+import CryptoKit
 import Foundation
 import Logging
 
@@ -9,7 +10,7 @@ struct Hako: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "hako",
         abstract: "microVM runtime for AI workloads on macOS",
-        subcommands: [Setup.self, Run.self, Bench.self, Pull.self]
+        subcommands: [Setup.self, Run.self, Bench.self, Pull.self, Commit.self]
     )
 }
 
@@ -23,6 +24,60 @@ struct CommonOptions: ParsableArguments {
     @Flag(name: .long) var verbose = false
     @Option(name: .long, help: "Extra kernel args, repeatable") var kernelArg: [String] = []
     @Flag(name: .long, help: "Give the guest a NAT network interface (off by default)") var network = false
+    @Option(name: .long, help: "Boot from a committed rootfs instead of --image") var from: String?
+    @Option(name: .long, help: "Kernel path (default ~/.hako/kernel/vmlinux-arm64)") var kernel: String?
+    @Flag(name: .long, help: "Lean guest: no VM overhead cores/memory, minimal mounts, no masked paths") var lean = false
+}
+
+extension CommonOptions {
+    /// Resolve image + base rootfs, clone a private rootfs for this run, build the container.
+    func makeContainer(_ mgr: inout ContainerManager, id: String) async throws -> (LinuxContainer, URL) {
+        let store = mgr.imageStore
+        let ref: String
+        let base: URL
+        let size: UInt64
+        if let from {
+            let meta = try Env.commitMeta(from)
+            ref = meta.image; size = meta.sizeInBytes; base = Env.commitPath(from)
+        } else {
+            ref = Env.normalize(image); size = fsSize.mib()
+            let img = try await store.get(reference: ref, pull: true)
+            base = try await Env.baseRootfs(for: img, sizeInBytes: size)
+        }
+        let img = try await store.get(reference: ref, pull: false)
+        let dir = Env.store.appending(path: "containers").appending(path: id)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let runfs = dir.appending(path: "rootfs.ext4")
+        try Env.clone(base, to: runfs)
+        let rootfs = Containerization.Mount.block(format: "ext4", source: runfs.path, destination: "/", options: [])
+        let c = try await mgr.create(id, image: img, rootfs: rootfs, networking: network) { cfg in try self.apply(to: &cfg) }
+        return (c, runfs)
+    }
+
+    /// Applies the shared VM shape to a container configuration.
+    func apply(to cfg: inout LinuxContainer.Configuration) throws {
+        cfg.cpus = cpus
+        cfg.memoryInBytes = memory.mib()
+        cfg.process.arguments = ["/bin/sh", "-c", "exec sleep infinity"]
+        if network { cfg.dns = DNS(nameservers: ["1.1.1.1", "8.8.8.8"]) }
+        if lean {
+            cfg.cpuOverhead = 0
+            cfg.memoryOverhead = 32.mib()
+            cfg.mounts = [
+                .any(type: "proc", source: "proc", destination: "/proc"),
+                .any(type: "devtmpfs", source: "none", destination: "/dev", options: ["nosuid", "mode=755"]),
+                .any(type: "devpts", source: "devpts", destination: "/dev/pts", options: ["nosuid", "noexec", "newinstance", "gid=5", "mode=0620", "ptmxmode=0666"]),
+                .any(type: "tmpfs", source: "tmpfs", destination: "/dev/shm", options: ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]),
+            ]
+            cfg.maskedPaths = []
+            cfg.readonlyPaths = []
+        }
+        for m in mount {
+            let p = m.split(separator: ":")
+            guard p.count == 2 else { throw ValidationError("mount must be host:guest") }
+            cfg.mounts.append(.share(source: String(p[0]), destination: String(p[1])))
+        }
+    }
 }
 
 /// One-time host setup: kernel, guest init, a base image.
@@ -34,22 +89,11 @@ struct Setup: AsyncParsableCommand {
         let fm = FileManager.default
         try fm.createDirectory(at: Env.kernelPath.deletingLastPathComponent(), withIntermediateDirectories: true)
         if force || !fm.fileExists(atPath: Env.kernelPath.path) {
-            print("Downloading kernel (Kata Containers 3.17.0, arm64)...")
-            let tmp = fm.temporaryDirectory.appending(path: "hako-kata-\(UUID().uuidString)")
-            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
-            defer { try? fm.removeItem(at: tmp) }
-            let tarball = tmp.appending(path: "kata.tar.xz")
+            print("Downloading kernel (Linux 6.12, Apple Containerization config, 28 MB)...")
             let (dl, _) = try await URLSession.shared.download(from: URL(string: Env.kernelURL)!)
-            try fm.moveItem(at: dl, to: tarball)
-            let tar = Process()
-            tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-            tar.arguments = ["-xf", tarball.path, "-C", tmp.path, "./opt/kata/share/kata-containers/"]
-            try tar.run(); tar.waitUntilExit()
-            guard tar.terminationStatus == 0 else { throw ValidationError("tar failed extracting kernel") }
-            // vmlinux.container is a symlink inside the tarball; read through it.
-            let src = tmp.appending(path: Env.kernelMemberPath)
-            let bytes = try Data(contentsOf: src)
-            guard bytes.count > 1_000_000 else { throw ValidationError("kernel extract looks wrong (\(bytes.count) bytes)") }
+            let bytes = try Data(contentsOf: dl)
+            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            guard digest == Env.kernelSHA256 else { throw ValidationError("kernel checksum mismatch: \(digest)") }
             try? fm.removeItem(at: Env.kernelPath)
             try bytes.write(to: Env.kernelPath)
             print("Kernel installed at \(Env.kernelPath.path)")
@@ -82,27 +126,15 @@ struct Pull: AsyncParsableCommand {
 struct Run: AsyncParsableCommand {
     @OptionGroup var opts: CommonOptions
     @Option(name: .long) var cwd: String = "/"
+    @Option(name: .long, help: "After the command exits, save the rootfs as a named commit") var commit: String?
     @Argument(parsing: .captureForPassthrough) var command: [String] = ["/bin/sh", "-c", "uname -a"]
 
     func run() async throws {
         let log = Env.makeLogger(verbose: opts.verbose)
-        var mgr = try await Env.manager(logger: log, extraKernelArgs: opts.kernelArg, network: opts.network)
+        var mgr = try await Env.manager(logger: log, extraKernelArgs: opts.kernelArg, network: opts.network, kernelOverride: opts.kernel)
         let id = "hako-\(UUID().uuidString.prefix(8).lowercased())"
 
-        let container = try await mgr.create(
-            id, reference: Env.normalize(opts.image),
-            rootfsSizeInBytes: opts.fsSize.mib(), networking: opts.network
-        ) { cfg in
-            cfg.cpus = opts.cpus
-            cfg.memoryInBytes = opts.memory.mib()
-            cfg.process.arguments = ["/bin/sh", "-c", "exec sleep infinity"]
-            if opts.network { cfg.dns = DNS(nameservers: ["1.1.1.1", "8.8.8.8"]) }
-            for m in opts.mount {
-                let p = m.split(separator: ":")
-                guard p.count == 2 else { throw ValidationError("mount must be host:guest") }
-                cfg.mounts.append(.share(source: String(p[0]), destination: String(p[1])))
-            }
-        }
+        let (container, runfs) = try await opts.makeContainer(&mgr, id: id)
         defer { try? mgr.delete(id) }
 
         try await container.create()
@@ -119,7 +151,46 @@ struct Run: AsyncParsableCommand {
         let status = try await proc.wait()
         try await proc.delete()
         try await container.stop()
+        if let name = commit {
+            guard status.exitCode == 0 else { throw ValidationError("command failed (exit \(status.exitCode)); not committing") }
+            try FileManager.default.createDirectory(at: Env.commitsDir, withIntermediateDirectories: true)
+            try Env.clone(runfs, to: Env.commitPath(name))
+            let meta: Env.CommitMeta
+            if let from = opts.from { meta = try Env.commitMeta(from) }
+            else { meta = .init(image: Env.normalize(opts.image), sizeInBytes: opts.fsSize.mib(), created: Date()) }
+            let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
+            try enc.encode(Env.CommitMeta(image: meta.image, sizeInBytes: meta.sizeInBytes, created: Date()))
+                .write(to: Env.commitsDir.appending(path: "\(name).json"))
+            FileHandle.standardError.write("committed \(name)\n".data(using: .utf8)!)
+        }
         if status.exitCode != 0 { throw ExitCode(status.exitCode) }
+    }
+}
+
+/// Manage committed rootfs images.
+struct Commit: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "List or remove committed rootfs images", subcommands: [List.self, Remove.self], defaultSubcommand: List.self)
+    struct List: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(commandName: "ls")
+        func run() async throws {
+            let fm = FileManager.default
+            let items = (try? fm.contentsOfDirectory(atPath: Env.commitsDir.path)) ?? []
+            for f in items.filter({ $0.hasSuffix(".json") }).sorted() {
+                let name = String(f.dropLast(5))
+                let m = try Env.commitMeta(name)
+                let attrs = try? fm.attributesOfItem(atPath: Env.commitPath(name).path)
+                let mb = ((attrs?[.size] as? UInt64) ?? 0) / 1_048_576
+                print("\(name)\t\(m.image)\t\(mb) MiB\t\(m.created.formatted(date: .abbreviated, time: .shortened))")
+            }
+        }
+    }
+    struct Remove: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(commandName: "rm")
+        @Argument var name: String
+        func run() async throws {
+            try? FileManager.default.removeItem(at: Env.commitPath(name))
+            try? FileManager.default.removeItem(at: Env.commitsDir.appending(path: "\(name).json"))
+        }
     }
 }
 
@@ -132,18 +203,11 @@ struct Bench: AsyncParsableCommand {
     func run() async throws {
         let log = Env.makeLogger(verbose: opts.verbose)
         let total = Clock()
-        var mgr = try await Env.manager(logger: log, extraKernelArgs: opts.kernelArg, network: opts.network)
+        var mgr = try await Env.manager(logger: log, extraKernelArgs: opts.kernelArg, network: opts.network, kernelOverride: opts.kernel)
         let id = "bench-\(UUID().uuidString.prefix(8).lowercased())"
 
         let tCreate = Clock()
-        let container = try await mgr.create(
-            id, reference: Env.normalize(opts.image),
-            rootfsSizeInBytes: opts.fsSize.mib(), networking: opts.network
-        ) { cfg in
-            cfg.cpus = opts.cpus
-            cfg.memoryInBytes = opts.memory.mib()
-            cfg.process.arguments = ["/bin/sh", "-c", "exec sleep infinity"]
-        }
+        let (container, _) = try await opts.makeContainer(&mgr, id: id)
         defer { try? mgr.delete(id) }
         let msRootfs = tCreate.ms
 

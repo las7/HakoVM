@@ -43,7 +43,7 @@ hako is three layers. Two of them are Apple's.
 ## Host filesystem layout
 
 ```
-~/hako/
+~/.hako/
   kernel/vmlinux-arm64      # you provide this
   store/                    # image store (OCI blobs, unpacked ext4, initfs)
 ```

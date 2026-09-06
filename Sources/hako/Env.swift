@@ -1,12 +1,14 @@
 import ArgumentParser
 import Containerization
 import ContainerizationOCI
+import CryptoKit
+import Darwin
 import Foundation
 import Logging
 
 /// Where hako keeps everything on the host.
 enum Env {
-    static let root = URL(fileURLWithPath: NSHomeDirectory()).appending(path: "hako")
+    static let root = URL(fileURLWithPath: NSHomeDirectory()).appending(path: ".hako")
     static let store = root.appending(path: "store")
     static let kernelPath = root.appending(path: "kernel/vmlinux-arm64")
     /// Prebuilt guest init published by Apple for this framework version.
@@ -20,11 +22,12 @@ enum Env {
 
     /// Builds a ContainerManager. Networking is deliberately off in v0:
     /// no vmnet, no extra entitlement, guest has no NIC.
-    static func manager(logger: Logger, extraKernelArgs: [String] = [], network: Bool = false) async throws -> ContainerManager {
-        guard FileManager.default.fileExists(atPath: kernelPath.path) else {
-            throw ValidationError("no kernel at \(kernelPath.path). Run `hako setup` first.")
+    static func manager(logger: Logger, extraKernelArgs: [String] = [], network: Bool = false, kernelOverride: String? = nil) async throws -> ContainerManager {
+        let kpath = kernelOverride.map { URL(fileURLWithPath: $0) } ?? kernelPath
+        guard FileManager.default.fileExists(atPath: kpath.path) else {
+            throw ValidationError("no kernel at \(kpath.path). Run `hako setup` first.")
         }
-        var kernel = Kernel(path: kernelPath, platform: .linuxArm)
+        var kernel = Kernel(path: kpath, platform: .linuxArm)
         kernel.commandLine.kernelArgs.append(contentsOf: extraKernelArgs)
         let imageStore = try ImageStore(path: store)
         // Networking is opt-in. When on, the guest gets a NAT interface via vmnet.
@@ -38,8 +41,42 @@ enum Env {
         )
     }
 
-    static let kernelURL = "https://github.com/kata-containers/kata-containers/releases/download/3.17.0/kata-static-3.17.0-arm64.tar.xz"
-    static let kernelMemberPath = "./opt/kata/share/kata-containers/vmlinux.container"
+    /// Linux 6.12 built from Apple's Containerization kernel config. Virtio-only, fast boot.
+    static let kernelURL = "https://github.com/las7/hakovm/releases/download/kernel-6.12/vmlinux-arm64"
+    static let kernelSHA256 = "7271c65721f31bb8f1c6effb39c464d05bfa0051266cadfef00208449d5d21bb"
+
+    static let rootfsDir = root.appending(path: "rootfs")
+    static let commitsDir = root.appending(path: "commits")
+
+    /// A flattened ext4 of the image, built once per (digest, size) and reused
+    /// for every run via APFS clone.
+    static func baseRootfs(for image: Containerization.Image, sizeInBytes: UInt64) async throws -> URL {
+        let fm = FileManager.default
+        try fm.createDirectory(at: rootfsDir, withIntermediateDirectories: true)
+        let key = image.digest.replacingOccurrences(of: "sha256:", with: "").prefix(16)
+        let dest = rootfsDir.appending(path: "\(key)-\(sizeInBytes / 1_048_576).ext4")
+        if fm.fileExists(atPath: dest.path) { return dest }
+        let tmp = rootfsDir.appending(path: ".tmp-\(UUID().uuidString).ext4")
+        _ = try await EXT4Unpacker(capacityInBytes: sizeInBytes).unpack(image, for: .current, at: tmp)
+        try fm.moveItem(at: tmp, to: dest)
+        return dest
+    }
+
+    /// Copy-on-write clone. O(1) on APFS; falls back to a real copy elsewhere.
+    static func clone(_ src: URL, to dst: URL) throws {
+        try? FileManager.default.removeItem(at: dst)
+        if clonefile(src.path, dst.path, 0) == 0 { return }
+        try FileManager.default.copyItem(at: src, to: dst)
+    }
+
+    struct CommitMeta: Codable { var image: String; var sizeInBytes: UInt64; var created: Date }
+    static func commitPath(_ name: String) -> URL { commitsDir.appending(path: "\(name).ext4") }
+    static func commitMeta(_ name: String) throws -> CommitMeta {
+        let url = commitsDir.appending(path: "\(name).json")
+        guard let d = try? Data(contentsOf: url) else { throw ValidationError("no commit named \(name)") }
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        return try dec.decode(CommitMeta.self, from: d)
+    }
 }
 
 /// Collects process output in memory.

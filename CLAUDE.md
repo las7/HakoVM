@@ -1,4 +1,4 @@
-# hako
+# HakoVM
 
 Firecracker-style microVM runtime for macOS, built on Apple's Containerization
 framework. Purpose: disposable, hardware-isolated sandboxes for AI agent
@@ -12,7 +12,7 @@ Sources/hako/
   Env.swift    # Env (paths, ContainerManager factory), BufferWriter,
                # HandleWriter (Writer impls), Clock
 signing/vz.entitlements   # com.apple.security.virtualization
-kernel/vmlinux-arm64      # gitignored; Kata 3.17.0 kernel
+~/.hako/                  # data dir: kernel/, store/, rootfs/, commits/
 docs/                     # architecture, design, performance, comparison, roadmap
 hooks/claude-code-bash.py # PreToolUse hook: Bash → hako run
 scripts/isobench.sh       # cross-runtime benchmark (docker/container/lima)
@@ -35,9 +35,17 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
 - Short image names are normalized Docker-style in `Env.normalize`
   (`python:3.12-alpine` → `docker.io/library/python:3.12-alpine`). The
   framework rejects unqualified refs.
-- `hako setup` downloads the Kata tarball and extracts the whole
-  `kata-containers/` dir; `vmlinux.container` is a relative symlink, so
-  extracting it alone yields a dangling link.
+- `hako setup` downloads `vmlinux-arm64` from this repo's `kernel-6.12`
+  GitHub release (built from apple/containerization `kernel/` with
+  `make TARGET_ARCH=arm64`, needs the `container` CLI) and verifies SHA256
+  in `Env.kernelSHA256`. Rebuilding the kernel means a new release asset and
+  a new hash.
+- Rootfs: `Env.baseRootfs` flattens an image to `~/.hako/rootfs/<digest>-<MiB>.ext4`
+  once; each run `clonefile`s it into `~/.hako/store/containers/<id>/rootfs.ext4`
+  and passes it as `Mount.block` to `mgr.create(id, image:, rootfs:)`.
+  `--commit` clones the run's file to `~/.hako/commits/NAME.ext4` + `NAME.json`.
+- `--lean` sets cpuOverhead 0, memoryOverhead 32 MiB, four mounts, no masked
+  or readonly paths. ~30 ms faster. Opt-in.
 - `hooks/claude-code-bash.py` is a PreToolUse hook returning `updatedInput`;
   test it by piping a JSON tool call into it and running the printed command.
 - `run` strips a leading `--` from the passthrough args; ArgumentParser leaves

@@ -10,7 +10,7 @@ The current working directory is mounted read-write at the same path inside
 the guest, so relative paths and absolute paths within the project both work.
 Nothing else on the host is visible. Environment knobs:
 
-  HAKO_BIN      path to hako            (default: hako on PATH, else ~/hako/.build/release/hako)
+  HAKO_BIN      path to hako            (default: hako on PATH, else ~/hakovm/.build/release/hako)
   HAKO_IMAGE    guest image            (default: docker.io/library/alpine:3.20)
   HAKO_NETWORK  "1" to give the guest a NAT interface (default: off)
   HAKO_MOUNT    extra host:guest mounts, comma separated
@@ -24,7 +24,7 @@ if data.get("tool_name") != "Bash":
 cmd = data.get("tool_input", {}).get("command", "")
 cwd = data.get("cwd") or os.getcwd()
 
-hako = os.environ.get("HAKO_BIN") or shutil.which("hako") or os.path.expanduser("~/hako/.build/release/hako")
+hako = os.environ.get("HAKO_BIN") or shutil.which("hako") or os.path.expanduser("~/hakovm/.build/release/hako")
 argv = [hako, "run",
         "--image", os.environ.get("HAKO_IMAGE", "docker.io/library/alpine:3.20"),
         "--memory", os.environ.get("HAKO_MEMORY", "1024"),
