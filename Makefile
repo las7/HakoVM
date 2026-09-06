@@ -10,3 +10,6 @@ sign:
 
 clean:
 	rm -rf .build
+
+bench: build
+	.build/release/mvm bench --execs 20

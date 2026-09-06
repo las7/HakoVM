@@ -19,8 +19,9 @@ enum Env {
 
     /// Builds a ContainerManager. Networking is deliberately off in v0:
     /// no vmnet, no extra entitlement, guest has no NIC.
-    static func manager(logger: Logger) async throws -> ContainerManager {
-        let kernel = Kernel(path: kernelPath, platform: .linuxArm)
+    static func manager(logger: Logger, extraKernelArgs: [String] = []) async throws -> ContainerManager {
+        var kernel = Kernel(path: kernelPath, platform: .linuxArm)
+        kernel.commandLine.kernelArgs.append(contentsOf: extraKernelArgs)
         let imageStore = try ImageStore(path: store)
         return try await ContainerManager(
             kernel: kernel,

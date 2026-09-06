@@ -1,0 +1,24 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    # Compiles and signs only. GitHub's macOS runners are themselves VMs and
+    # cannot boot nested Virtualization.framework guests.
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode_26.app || true
+      - name: Swift version
+        run: swift --version
+      - name: Build
+        run: swift build -c release --product mvm
+      - name: Sign
+        run: make sign
+      - name: Smoke
+        run: .build/release/mvm --help

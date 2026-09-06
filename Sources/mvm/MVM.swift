@@ -21,6 +21,7 @@ struct CommonOptions: ParsableArguments {
     @Option(name: .long, help: "Rootfs size in MiB") var fsSize: UInt64 = 2048
     @Option(name: .long, help: "Host dir to share, host:guest") var mount: [String] = []
     @Flag(name: .long) var verbose = false
+    @Option(name: .long, help: "Extra kernel args, repeatable") var kernelArg: [String] = []
 }
 
 /// Pull an image into the local store so later boots are offline.
@@ -42,7 +43,7 @@ struct Run: AsyncParsableCommand {
 
     func run() async throws {
         let log = Env.makeLogger(verbose: opts.verbose)
-        var mgr = try await Env.manager(logger: log)
+        var mgr = try await Env.manager(logger: log, extraKernelArgs: opts.kernelArg)
         let id = "mvm-\(UUID().uuidString.prefix(8).lowercased())"
 
         let container = try await mgr.create(
@@ -87,7 +88,7 @@ struct Bench: AsyncParsableCommand {
     func run() async throws {
         let log = Env.makeLogger(verbose: opts.verbose)
         let total = Clock()
-        var mgr = try await Env.manager(logger: log)
+        var mgr = try await Env.manager(logger: log, extraKernelArgs: opts.kernelArg)
         let id = "bench-\(UUID().uuidString.prefix(8).lowercased())"
 
         let tCreate = Clock()
