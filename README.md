@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/architecture.md"><strong>Architecture</strong></a> · <a href="docs/design.md"><strong>Design</strong></a> · <a href="docs/performance.md"><strong>Performance</strong></a> · <a href="docs/roadmap.md"><strong>Roadmap</strong></a>
+  <a href="#install"><strong>Install</strong></a> · <a href="docs/comparison.md"><strong>vs Docker / Apple container / Lima</strong></a> · <a href="docs/design.md"><strong>Design</strong></a> · <a href="docs/performance.md"><strong>Performance</strong></a> · <a href="docs/roadmap.md"><strong>Roadmap</strong></a>
 </p>
 
 Boot a hardware-isolated Linux VM from any OCI image in about 300 ms, run
@@ -22,9 +22,8 @@ commands in it at ~10 ms each, throw it away. No daemon, no Docker, no root.
 The guest has no network card unless you give it one.
 
 ```bash
-make build                                  # swift build + codesign
-.build/release/mvm pull                     # cache alpine:3.20
-.build/release/mvm run --mount $PWD:/work -- /bin/sh -c 'ls /work'
+curl -fsSL https://raw.githubusercontent.com/las7/microvm/main/install.sh | sh
+mvm run --mount $PWD:/work --cwd /work -- python3 -c 'print("hello from a VM")'
 ```
 
 ```
@@ -34,6 +33,12 @@ boot to init   : 310 ms
 exec p50/p90   : 11 / 12 ms  (n=20)
 stop           : 8 ms
 ```
+
+| Fresh env → first command | Exec in running env | Isolation layer RSS |
+|---|---|---|
+| **~360 ms** (Docker: ~200, Apple `container`: ~900, Lima: 12 s) | **8 ms** (Lima: 48, Docker: 75, Apple: 93) | **~20 MB** per VM (Docker Desktop: ~430) |
+
+Full numbers and caveats in [docs/comparison.md](docs/comparison.md).
 
 ## Why microvm?
 
@@ -59,47 +64,85 @@ for one job: giving an AI agent a disposable machine it cannot escape from.
 - **Boots a Linux microVM** from any OCI image via Virtualization.framework.
 - **Runs commands** over vsock with streamed stdout/stderr and exit codes.
 - **Shares host directories** into the guest with virtiofs, read-write.
-- **No NIC.** The guest has loopback only. Host access is exactly the mounts you declare.
+- **No NIC by default.** Loopback only. Host access is exactly the mounts you declare.
+  `--network` opts one run into a NAT interface.
 - **No daemon, no root.** One signed binary. Images cache under `~/microvm/store`.
+- **Claude Code hook** that routes every Bash call into a VM with only the project mounted.
+
+## Using it for AI work
+
+**Code interpreter.** Run model-generated code, get stdout, exit code and files back.
+The guest cannot reach the network or any host path you did not mount.
+
+```bash
+mvm run --image python:3.12-alpine --mount ./out:/work --cwd /work -- python3 /work/task.py
+echo "exit=$?"; cat out/result.json
+```
+
+**Dependencies.** The guest is offline by default, so install once with
+`--network` into a mounted directory, then every later run reuses it offline:
+
+```bash
+mvm run --network --image python:3.12-alpine --mount ./venv:/venv --mount ~/.cache/pip:/root/.cache/pip \
+  -- /bin/sh -c 'python3 -m venv /venv && /venv/bin/pip install requests rich'
+mvm run --image python:3.12-alpine --mount ./venv:/venv --mount .:/work --cwd /work -- /venv/bin/python main.py
+```
+
+Same pattern works for `npm` with `node_modules`, `cargo` with `target`, `apk`
+with a mounted overlay. Baking deps into an image and pointing `--image` at it
+also works with any registry. Commit/fork of a prepared rootfs is on the
+[roadmap](docs/roadmap.md) so this becomes one command.
+
+**Claude Code.** Put every Bash call the agent makes inside a VM. Add to
+`.claude/settings.json`:
+
+```json
+{"hooks": {"PreToolUse": [{"matcher": "Bash",
+  "hooks": [{"type": "command", "command": "python3 ~/microvm/hooks/claude-code-bash.py"}]}]}}
+```
+
+The project directory is mounted at the same path, so the agent's relative and
+absolute paths keep working. `MVM_IMAGE`, `MVM_NETWORK=1` and `MVM_MOUNT`
+tune it. Round trip per command is about 0.7 s including the boot; a warm pool
+is next on the roadmap to bring that to the exec latency.
+
+**Agent SDK / any language.** Shell out to `mvm run`. Exit code and stdio are
+passed through unchanged. A Unix-socket API with `acquire`/`exec`/`release` is
+the next milestone.
 
 ## CLI
 
 ```bash
+mvm setup                                 # one-time: kernel + guest init + alpine
 mvm pull [image]                          # cache an image for offline boots
 mvm run [opts] -- <cmd...>                # fresh VM, run one command, destroy
-mvm run --mount /host/dir:/work -- ...    # share a directory
+mvm run --image python:3.12-alpine -- ... # any OCI image; short names resolve like Docker
+mvm run --mount /host/dir:/work -- ...    # share a directory (repeatable)
+mvm run --network -- ...                  # give this run a NAT interface
 mvm run --cpus 1 --memory 256 -- ...      # size the VM
 mvm run --kernel-arg quiet -- ...         # extra kernel command line
 mvm bench [--execs N]                     # boot / exec / stop timings
 ```
 
-## Requirements
+## Install
 
-- Apple Silicon, macOS 26 or later
-- Xcode 26 / Swift 6.0 toolchain
-- A Linux kernel with virtio built in (see [Setup](#setup))
+Apple Silicon and macOS 26 or later. No sudo, no developer account.
 
-## Setup
+```bash
+curl -fsSL https://raw.githubusercontent.com/las7/microvm/main/install.sh | sh
+```
+
+That drops `mvm` in `~/.local/bin` and runs `mvm setup`, which downloads a
+Linux kernel from the Kata Containers project and caches Apple's guest init
+plus alpine. About 300 MB of downloads, once.
+
+From source, with Xcode 26:
 
 ```bash
 git clone https://github.com/las7/microvm && cd microvm
-
-# Kernel (once). Kata Containers ships one with the right config.
-mkdir -p kernel
-curl -sSL -o /tmp/kata.tar.xz \
-  https://github.com/kata-containers/kata-containers/releases/download/3.17.0/kata-static-3.17.0-arm64.tar.xz
-tar -xf /tmp/kata.tar.xz -C /tmp ./opt/kata/share/kata-containers/
-cp -L /tmp/opt/kata/share/kata-containers/vmlinux.container kernel/vmlinux-arm64
-
-make build
-.build/release/mvm bench
+make install          # build, sign with the virtualization entitlement, copy to ~/.local/bin
+mvm setup
 ```
-
-The guest init is Apple's prebuilt `vminit` image, pulled from GitHub's
-container registry on first run. No Linux cross-build is needed.
-
-The binary must carry the `com.apple.security.virtualization` entitlement.
-`make build` ad-hoc signs it. No Apple developer account required.
 
 ## Where it is going
 

@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "microvm",
-    platforms: [.macOS(.v15)],
+    platforms: [.macOS("26.0")],
     dependencies: [
         .package(url: "https://github.com/apple/containerization.git", exact: "0.44.0"),
         .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.7.0"),

@@ -1,0 +1,33 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode_26.app || true
+      - name: Build
+        run: swift build -c release --product mvm
+      - name: Sign
+        run: make sign
+      - name: Package
+        run: |
+          mkdir -p dist/pkg
+          cp .build/release/mvm signing/vz.entitlements dist/pkg/
+          tar -C dist/pkg -czf "dist/mvm-${GITHUB_REF_NAME}-arm64.tar.gz" mvm vz.entitlements
+          shasum -a 256 "dist/mvm-${GITHUB_REF_NAME}-arm64.tar.gz" > "dist/mvm-${GITHUB_REF_NAME}-arm64.tar.gz.sha256"
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/mvm-${{ github.ref_name }}-arm64.tar.gz
+            dist/mvm-${{ github.ref_name }}-arm64.tar.gz.sha256
+          generate_release_notes: true

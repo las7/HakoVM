@@ -8,12 +8,15 @@ workloads. Swift 6, Apple Silicon, macOS 26+.
 
 ```
 Sources/mvm/
-  MVM.swift    # ArgumentParser CLI: Pull, Run, Bench
+  MVM.swift    # ArgumentParser CLI: Setup, Pull, Run, Bench
   Env.swift    # Env (paths, ContainerManager factory), BufferWriter,
                # HandleWriter (Writer impls), Clock
 signing/vz.entitlements   # com.apple.security.virtualization
 kernel/vmlinux-arm64      # gitignored; Kata 3.17.0 kernel
-docs/                     # architecture, design, performance, roadmap
+docs/                     # architecture, design, performance, comparison, roadmap
+hooks/claude-code-bash.py # PreToolUse hook: Bash → mvm run
+scripts/isobench.sh       # cross-runtime benchmark (docker/container/lima)
+install.sh                # curl | sh installer, pulls latest GitHub release
 ```
 
 Stack: mvm → Containerization (ContainerManager, LinuxContainer, exec over
@@ -26,8 +29,17 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
   the vminit image reference in Env.swift must match the framework version.
 - Binary must be codesigned with the virtualization entitlement or VM creation
   fails. `make build` does it. After a bare `swift build`, run `make sign`.
-- Networking is off (`network: nil`, `networking: false`). Guest has loopback
-  only. Do not add a NIC without a design note.
+- Networking is off by default. `--network` builds a `VmnetNetwork` (macOS 26
+  API; Package.swift declares `.macOS("26.0")`) and sets DNS. Works with the
+  ad-hoc signature, no vmnet entitlement needed.
+- Short image names are normalized Docker-style in `Env.normalize`
+  (`python:3.12-alpine` → `docker.io/library/python:3.12-alpine`). The
+  framework rejects unqualified refs.
+- `mvm setup` downloads the Kata tarball and extracts the whole
+  `kata-containers/` dir; `vmlinux.container` is a relative symlink, so
+  extracting it alone yields a dangling link.
+- `hooks/claude-code-bash.py` is a PreToolUse hook returning `updatedInput`;
+  test it by piping a JSON tool call into it and running the printed command.
 - `run` strips a leading `--` from the passthrough args; ArgumentParser leaves
   it in.
 - zsh is the shell here. Word-splitting loops need `bash` or an array.
