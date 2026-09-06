@@ -17,6 +17,35 @@ This is the target design. The [roadmap](roadmap.md) says what exists.
 6. **Hosting untrusted MCP servers.** Third-party tools run in a VM, exposed to
    the agent over a socket, never on the host.
 
+```mermaid
+flowchart TB
+    subgraph agents["Agents"]
+        A1[coding agent]
+        A2[code interpreter]
+        A3[eval runner]
+        A4[browser agent]
+    end
+    subgraph api["Runtime API"]
+        P["profiles: coder · interpreter · eval · browser · mcp-host"]
+        Q["acquire → exec → release"]
+    end
+    subgraph pool["Warm pool (per profile)"]
+        W1[VM]:::vm
+        W2[VM]:::vm
+        W3[VM]:::vm
+    end
+    subgraph host["Host-side services"]
+        N["egress proxy<br/>hostname allowlist"]
+        C["credential broker"]
+        L["audit log"]
+    end
+    agents --> api --> pool
+    pool -- "vsock only" --> N
+    N --> C
+    api --> L
+    classDef vm fill:#e8f4ff,stroke:#5b9bd5
+```
+
 ## Primitives
 
 **Profile.** A named recipe: base image, CPU and memory, mounts, network
@@ -39,6 +68,16 @@ on release.
 can use through the framework, so fork is disk-level: a sandbox that has done
 expensive setup can `commit` its rootfs. Later acquires clone that ext4 file
 with APFS `clonefile` and boot in ~300 ms with the work already done.
+
+```mermaid
+flowchart LR
+    G["guest process"] -->|"TCP"| T["guest TCP stack"]
+    T -->|"vsock (no NIC)"| U["host userspace TCP stack"]
+    U -->|"allowlisted hostname"| I["internet"]
+    U -.->|"anything else"| X["dropped + logged"]
+    U -->|"api.github.com, registry"| C["credential broker injects token"]
+    C --> I
+```
 
 **Network policy.** The guest has no NIC. Its only link is vsock to a
 host-side userspace TCP stack. Every connection terminates on the host, so

@@ -10,7 +10,7 @@ struct Hako: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "hako",
         abstract: "microVM runtime for AI workloads on macOS",
-        subcommands: [Setup.self, Run.self, Bench.self, Pull.self, Commit.self]
+        subcommands: [Setup.self, Run.self, Bench.self, Pull.self, Commit.self, Mcp.self]
     )
 }
 
@@ -38,15 +38,17 @@ extension CommonOptions {
         let size: UInt64
         if let from {
             let meta = try Env.commitMeta(from)
-            ref = meta.image; size = meta.sizeInBytes; base = Env.commitPath(from)
+            ref = meta.image; size = meta.sizeInBytes; base = try Env.commitPath(from)
         } else {
             ref = Env.normalize(image); size = fsSize.mib()
             let img = try await store.get(reference: ref, pull: true)
             base = try await Env.baseRootfs(for: img, sizeInBytes: size)
         }
         let img = try await store.get(reference: ref, pull: false)
+        Env.reapStaleRuns()
         let dir = Env.store.appending(path: "containers").appending(path: id)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try "\(getpid())".write(to: dir.appending(path: "pid"), atomically: true, encoding: .utf8)
         let runfs = dir.appending(path: "rootfs.ext4")
         try Env.clone(base, to: runfs)
         let rootfs = Containerization.Mount.block(format: "ext4", source: runfs.path, destination: "/", options: [])
@@ -126,44 +128,31 @@ struct Pull: AsyncParsableCommand {
 struct Run: AsyncParsableCommand {
     @OptionGroup var opts: CommonOptions
     @Option(name: .long) var cwd: String = "/"
-    @Option(name: .long, help: "After the command exits, save the rootfs as a named commit") var commit: String?
+    @Option(name: .long, help: "After the command exits 0, save the rootfs as a named commit") var commit: String?
+    @Option(name: .long, help: "Kill the command after N seconds (exit 124)") var timeout: Int?
+    @Option(name: .long, help: "KEY=VALUE for the guest process, repeatable") var env: [String] = []
+    @Flag(name: .long, help: "Capture output and print one JSON object instead of streaming") var json = false
     @Argument(parsing: .captureForPassthrough) var command: [String] = ["/bin/sh", "-c", "uname -a"]
 
     func run() async throws {
-        let log = Env.makeLogger(verbose: opts.verbose)
-        var mgr = try await Env.manager(logger: log, extraKernelArgs: opts.kernelArg, network: opts.network, kernelOverride: opts.kernel)
-        let id = "hako-\(UUID().uuidString.prefix(8).lowercased())"
-
-        let (container, runfs) = try await opts.makeContainer(&mgr, id: id)
-        defer { try? mgr.delete(id) }
-
-        try await container.create()
-        try await container.start()
-
-        let argv = command.first == "--" ? Array(command.dropFirst()) : command
-        let proc = try await container.exec("main") { p in
-            p.arguments = argv
-            p.workingDirectory = cwd
-            p.stdout = HandleWriter(.standardOutput)
-            p.stderr = HandleWriter(.standardError)
+        // Watchdog: if teardown ever wedges past the deadline, exit anyway. The
+        // VM lives in this process, so exiting destroys it.
+        if let t = timeout {
+            let grace = Double(t) + 30
+            Task.detached {
+                try? await Task.sleep(for: .seconds(grace))
+                FileHandle.standardError.write("hako: watchdog fired after \(Int(grace))s; exiting\n".data(using: .utf8)!)
+                Darwin.exit(124)
+            }
         }
-        try await proc.start()
-        let status = try await proc.wait()
-        try await proc.delete()
-        try await container.stop()
-        if let name = commit {
-            guard status.exitCode == 0 else { throw ValidationError("command failed (exit \(status.exitCode)); not committing") }
-            try FileManager.default.createDirectory(at: Env.commitsDir, withIntermediateDirectories: true)
-            try Env.clone(runfs, to: Env.commitPath(name))
-            let meta: Env.CommitMeta
-            if let from = opts.from { meta = try Env.commitMeta(from) }
-            else { meta = .init(image: Env.normalize(opts.image), sizeInBytes: opts.fsSize.mib(), created: Date()) }
-            let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
-            try enc.encode(Env.CommitMeta(image: meta.image, sizeInBytes: meta.sizeInBytes, created: Date()))
-                .write(to: Env.commitsDir.appending(path: "\(name).json"))
-            FileHandle.standardError.write("committed \(name)\n".data(using: .utf8)!)
+        let r = try await Sandbox.run(opts: opts, cwd: cwd, command: command, env: env, timeout: timeout, commit: commit, stream: !json)
+        if json {
+            let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys]
+            print(String(decoding: try enc.encode(r), as: UTF8.self))
+        } else if let c = r.committed {
+            FileHandle.standardError.write("committed \(c)\n".data(using: .utf8)!)
         }
-        if status.exitCode != 0 { throw ExitCode(status.exitCode) }
+        if r.exit != 0 { throw ExitCode(r.exit) }
     }
 }
 
@@ -178,7 +167,7 @@ struct Commit: AsyncParsableCommand {
             for f in items.filter({ $0.hasSuffix(".json") }).sorted() {
                 let name = String(f.dropLast(5))
                 let m = try Env.commitMeta(name)
-                let attrs = try? fm.attributesOfItem(atPath: Env.commitPath(name).path)
+                let attrs = try? fm.attributesOfItem(atPath: (try Env.commitPath(name)).path)
                 let mb = ((attrs?[.size] as? UInt64) ?? 0) / 1_048_576
                 print("\(name)\t\(m.image)\t\(mb) MiB\t\(m.created.formatted(date: .abbreviated, time: .shortened))")
             }
@@ -188,7 +177,7 @@ struct Commit: AsyncParsableCommand {
         static let configuration = CommandConfiguration(commandName: "rm")
         @Argument var name: String
         func run() async throws {
-            try? FileManager.default.removeItem(at: Env.commitPath(name))
+            try? FileManager.default.removeItem(at: try Env.commitPath(name))
             try? FileManager.default.removeItem(at: Env.commitsDir.appending(path: "\(name).json"))
         }
     }

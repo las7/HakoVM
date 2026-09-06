@@ -15,6 +15,23 @@ Exec latency for `/bin/true` through vsock: p50 11 ms, p90 12 ms. Stop: 8 ms.
 Kernel command line flags `quiet`, `loglevel=0`, `mitigations=off`, `nokaslr`
 and `init_on_alloc=0` made no measurable difference.
 
+```mermaid
+gantt
+    dateFormat X
+    axisFormat %L ms
+    title One `hako run` on python:3.12-alpine from a commit (~450 ms total)
+    section host
+    clone rootfs        :0, 1
+    VZ configure+start  :1, 100
+    section guest
+    kernel boot         :100, 200
+    vminitd + mounts    :200, 245
+    section command
+    exec /bin/true      :245, 253
+    section teardown
+    stop VM             :253, 263
+```
+
 ## Where the time goes
 
 From the guest's own clock at first exec (`/proc/uptime` ≈ 0.29 s):

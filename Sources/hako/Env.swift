@@ -42,7 +42,7 @@ enum Env {
     }
 
     /// Linux 6.12 built from Apple's Containerization kernel config. Virtio-only, fast boot.
-    static let kernelURL = "https://github.com/las7/hakovm/releases/download/kernel-6.12/vmlinux-arm64"
+    static let kernelURL = "https://github.com/las7/HakoVM/releases/download/kernel-6.12/vmlinux-arm64"
     static let kernelSHA256 = "7271c65721f31bb8f1c6effb39c464d05bfa0051266cadfef00208449d5d21bb"
 
     static let rootfsDir = root.appending(path: "rootfs")
@@ -62,6 +62,42 @@ enum Env {
         return dest
     }
 
+    /// Remove per-run directories whose owning process is gone (crash, SIGKILL).
+    static func reapStaleRuns() {
+        let fm = FileManager.default
+        let dir = store.appending(path: "containers")
+        for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] {
+            let d = dir.appending(path: name)
+            let pidFile = d.appending(path: "pid")
+            guard let txt = try? String(contentsOf: pidFile, encoding: .utf8), let pid = pid_t(txt.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                // No pid file: older layout or mid-creation. Reap if older than 10 minutes.
+                if let m = (try? fm.attributesOfItem(atPath: d.path))?[.modificationDate] as? Date, Date().timeIntervalSince(m) > 600 {
+                    try? fm.removeItem(at: d)
+                }
+                continue
+            }
+            if pid != getpid() && kill(pid, 0) != 0 && errno == ESRCH { try? fm.removeItem(at: d) }
+        }
+    }
+
+    /// Symlinks inside a shared directory that resolve outside it are removed.
+    /// The host would otherwise follow them when it reads the agent's output.
+    /// Returns the paths removed.
+    static func quarantineEscapingSymlinks(shareRoot: String) -> [String] {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: shareRoot).resolvingSymlinksInPath().path
+        guard let e = fm.enumerator(at: URL(fileURLWithPath: root), includingPropertiesForKeys: [.isSymbolicLinkKey], options: [.producesRelativePathURLs]) else { return [] }
+        var removed: [String] = []
+        for case let url as URL in e {
+            guard (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true else { continue }
+            let target = URL(fileURLWithPath: url.path).resolvingSymlinksInPath().path
+            if !(target == root || target.hasPrefix(root + "/")) {
+                try? fm.removeItem(at: url); removed.append(url.path)
+            }
+        }
+        return removed
+    }
+
     /// Copy-on-write clone. O(1) on APFS; falls back to a real copy elsewhere.
     static func clone(_ src: URL, to dst: URL) throws {
         try? FileManager.default.removeItem(at: dst)
@@ -70,8 +106,19 @@ enum Env {
     }
 
     struct CommitMeta: Codable { var image: String; var sizeInBytes: UInt64; var created: Date }
-    static func commitPath(_ name: String) -> URL { commitsDir.appending(path: "\(name).ext4") }
+
+    /// Commit names are a single path segment: letters, digits, dot, dash, underscore.
+    static func validateCommitName(_ name: String) throws {
+        let ok = !name.isEmpty && name.count <= 64 && !name.hasPrefix(".") && !name.hasPrefix("-")
+            && name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "_") }
+        guard ok else { throw ValidationError("invalid commit name '\(name)': use [A-Za-z0-9._-], max 64 chars") }
+    }
+    static func commitPath(_ name: String) throws -> URL {
+        try validateCommitName(name)
+        return commitsDir.appending(path: "\(name).ext4")
+    }
     static func commitMeta(_ name: String) throws -> CommitMeta {
+        try validateCommitName(name)
         let url = commitsDir.appending(path: "\(name).json")
         guard let d = try? Data(contentsOf: url) else { throw ValidationError("no commit named \(name)") }
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601

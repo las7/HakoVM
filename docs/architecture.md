@@ -27,6 +27,26 @@ hako is three layers. Two of them are Apple's.
 
 ## Boot path
 
+```mermaid
+sequenceDiagram
+    participant CLI as hako
+    participant S as ~/.hako
+    participant VZ as Virtualization.framework
+    participant G as guest (vminitd)
+    CLI->>S: base ext4 for image? (build once from OCI layers)
+    CLI->>S: clonefile → containers/id/rootfs.ext4  (0–1 ms)
+    CLI->>VZ: configure: kernel, initfs, rootfs, virtiofs shares, vsock
+    VZ->>G: boot kernel (~100 ms) → vminitd (~100 ms)
+    CLI->>G: gRPC over vsock: start init process
+    CLI->>G: exec command, stream stdio (~8 ms)
+    G-->>CLI: exit status
+    CLI->>G: stop (kill -1, umount)
+    CLI->>VZ: VM stop; delete containers/id
+    opt --commit NAME
+        CLI->>S: clonefile rootfs.ext4 → commits/NAME.ext4
+    end
+```
+
 1. `ContainerManager` resolves the image from the local store, or pulls it.
 2. The image layers are flattened into an ext4 block file per sandbox.
 3. `LinuxContainer.create()` builds a `VZVirtualMachineConfiguration`:
@@ -44,9 +64,27 @@ hako is three layers. Two of them are Apple's.
 
 ```
 ~/.hako/
-  kernel/vmlinux-arm64      # you provide this
-  store/                    # image store (OCI blobs, unpacked ext4, initfs)
+  kernel/vmlinux-arm64      # from `hako setup` (Apple Containerization config, Linux 6.12)
+  store/
+    content/                # OCI blobs
+    initfs.ext4             # Apple's vminit guest image, flattened
+    containers/<id>/        # one dir per live run: rootfs.ext4 clone, pid, bootlog
+  rootfs/<digest>-<MiB>.ext4  # one flattened base per image; runs clone it
+  commits/NAME.ext4 + .json   # saved rootfs images from --commit
 ```
+
+```mermaid
+flowchart LR
+    OCI["OCI image layers<br/>store/content"] -->|"flatten once"| BASE["rootfs/&lt;digest&gt;.ext4"]
+    BASE -->|"clonefile"| R1["containers/run-1/rootfs.ext4"]
+    BASE -->|"clonefile"| R2["containers/run-2/rootfs.ext4"]
+    R1 -->|"--commit deps"| C1["commits/deps.ext4"]
+    C1 -->|"clonefile"| R3["containers/run-3/rootfs.ext4"]
+    C1 -->|"clonefile"| R4["containers/run-4/rootfs.ext4"]
+    R3 -->|"--commit deps-ml"| C2["commits/deps-ml.ext4"]
+```
+
+Every arrow is copy-on-write. Disk cost is the blocks that differ.
 
 ## Security boundary
 

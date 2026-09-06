@@ -8,7 +8,9 @@ workloads. Swift 6, Apple Silicon, macOS 26+.
 
 ```
 Sources/hako/
-  Hako.swift    # ArgumentParser CLI: Setup, Pull, Run, Bench
+  Hako.swift    # ArgumentParser CLI: Setup, Pull, Run, Bench, Commit, Mcp; CommonOptions.makeContainer
+  Sandbox.swift # Sandbox.run: boot → exec → bounded teardown → RunResult; withDeadline; HAKO_TRACE
+  Mcp.swift     # MCP stdio server (hand-rolled JSON-RPC, no SDK): hako_run, hako_commits
   Env.swift    # Env (paths, ContainerManager factory), BufferWriter,
                # HandleWriter (Writer impls), Clock
 signing/vz.entitlements   # com.apple.security.virtualization
@@ -51,6 +53,15 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
 - `run` strips a leading `--` from the passthrough args; ArgumentParser leaves
   it in.
 - zsh is the shell here. Word-splitting loops need `bash` or an array.
+
+- Teardown is deadline-bounded (`withDeadline` in Sandbox.swift). A fork bomb
+  starves vminitd so the agent-side `wait(timeoutInSeconds:)` never returns;
+  the host-side deadline plus `vm.stop()` (hypervisor level) handles it. The
+  CLI also arms a watchdog at timeout+30 s. `HAKO_TRACE=1` prints phase timings
+  to stderr; use it first for any hang.
+- `CommonOptions` can't be constructed with `init()`; use
+  `try CommonOptions.parse([])` (see Mcp.swift).
+- Red-team script: `scripts/redteam.sh`; findings and fixes in docs/security.md.
 
 ## Build & test
 

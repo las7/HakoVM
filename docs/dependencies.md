@@ -4,6 +4,21 @@ The guest is offline by default and disposable by design, so "install it in
 the VM" has to be a deliberate act. HakoVM gives you three ways, from most to
 least persistent. Pick by how often the dependency set changes.
 
+```mermaid
+flowchart LR
+    subgraph once["once, with --network"]
+        I["image"] --> S["pip / npm / apk install"] --> CM["--commit deps"]
+    end
+    subgraph many["every task, offline"]
+        CM -->|"clone"| T1["task 1"]
+        CM -->|"clone"| T2["task 2"]
+        CM -->|"clone"| T3["task N"]
+    end
+    subgraph layer["layer when needed"]
+        CM -->|"--from deps --commit deps-ml"| CM2["deps-ml"]
+    end
+```
+
 ## 1. Commit: install once into the machine, boot from it forever
 
 ```bash

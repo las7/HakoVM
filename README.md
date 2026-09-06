@@ -7,14 +7,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/las7/hakovm/actions"><img src="https://github.com/las7/hakovm/actions/workflows/build.yml/badge.svg" alt="Build"></a>
-  <a href="https://github.com/las7/hakovm/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License"></a>
+  <a href="https://github.com/las7/HakoVM/actions"><img src="https://github.com/las7/HakoVM/actions/workflows/build.yml/badge.svg" alt="Build"></a>
+  <a href="https://github.com/las7/HakoVM/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License"></a>
   <img src="https://img.shields.io/badge/platform-macOS%2026%20%7C%20Apple%20Silicon-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/swift-6.0-orange" alt="Swift">
 </p>
 
 <p align="center">
-  <a href="#install"><strong>Install</strong></a> · <a href="docs/comparison.md"><strong>vs Docker / Apple container / Lima</strong></a> · <a href="docs/design.md"><strong>Design</strong></a> · <a href="docs/performance.md"><strong>Performance</strong></a> · <a href="docs/roadmap.md"><strong>Roadmap</strong></a>
+  <a href="#install"><strong>Install</strong></a> · <a href="docs/agents.md"><strong>For agents</strong></a> · <a href="docs/comparison.md"><strong>vs Docker / Apple container / Lima</strong></a> · <a href="docs/design.md"><strong>Design</strong></a> · <a href="docs/performance.md"><strong>Performance</strong></a> · <a href="docs/roadmap.md"><strong>Roadmap</strong></a>
 </p>
 
 Boot a hardware-isolated Linux VM from any OCI image in about 300 ms, run
@@ -22,7 +22,7 @@ commands in it at ~10 ms each, throw it away. No daemon, no Docker, no root.
 The guest has no network card unless you give it one.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/las7/hakovm/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/las7/HakoVM/main/install.sh | sh
 hako run --mount $PWD:/work --cwd /work -- python3 -c 'print("hello from a VM")'
 ```
 
@@ -58,6 +58,15 @@ for one job: giving an AI agent a disposable machine it cannot escape from.
 | Daemon | yes | yes | no |
 | Root / sudo | Docker: yes | install only | no |
 | Designed for | dev containers | dev containers | agent sandboxes |
+
+```mermaid
+flowchart LR
+    A["agent<br/>(Claude Code · MCP · CLI)"] -->|"hako run"| H["hako<br/>one process, no daemon"]
+    H -->|"Virtualization.framework"| VM["microVM<br/>own Linux kernel · no NIC"]
+    H -->|"clonefile"| D["~/.hako<br/>base images · commits"]
+    W["your project dir"] <-->|"virtiofs, only what you --mount"| VM
+    VM -->|"stdout · exit code"| A
+```
 
 ## What it does today
 
@@ -106,9 +115,20 @@ absolute paths keep working. `HAKO_IMAGE`, `HAKO_NETWORK=1` and `HAKO_MOUNT`
 tune it. Round trip per command is about 0.7 s including the boot; a warm pool
 is next on the roadmap to bring that to the exec latency.
 
-**Agent SDK / any language.** Shell out to `hako run`. Exit code and stdio are
-passed through unchanged. A Unix-socket API with `acquire`/`exec`/`release` is
-the next milestone.
+**MCP server.** One command registers HakoVM as a tool for any MCP client:
+
+```bash
+claude mcp add hako -- hako mcp --image python:3.12-alpine --mount "$PWD:/work"
+```
+
+The model gets `hako_run` (command, image or commit, timeout, cwd) and
+`hako_commits`. Network and extra mounts are refused unless you start the
+server with `--allow-network` / `--allow-mounts`.
+
+**Any language.** `hako run --json --timeout 60 -- ...` prints one JSON
+object with stdout, stderr, exit code and timings. See
+[docs/agents.md](docs/agents.md) for all four integration paths and the
+patterns that work.
 
 ## CLI
 
@@ -122,7 +142,9 @@ hako run --network -- ...                  # give this run a NAT interface
 hako run --commit NAME -- ...             # save the rootfs after the command exits 0
 hako run --from NAME -- ...               # boot a clone of a commit
 hako commit ls | hako commit rm NAME      # manage commits
+hako run --json --timeout 60 -- ...       # machine-readable result, kill after 60 s (exit 124)
 hako run --lean -- ...                    # minimal guest mounts, no VM overhead: ~30 ms faster
+hako mcp [--allow-network] [--allow-mounts]  # MCP tool server on stdio
 hako run --cpus 1 --memory 256 -- ...      # size the VM
 hako run --kernel-arg quiet -- ...         # extra kernel command line
 hako bench [--execs N]                     # boot / exec / stop timings
@@ -133,7 +155,7 @@ hako bench [--execs N]                     # boot / exec / stop timings
 Apple Silicon and macOS 26 or later. No sudo, no developer account.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/las7/hakovm/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/las7/HakoVM/main/install.sh | sh
 ```
 
 That drops `hako` in `~/.local/bin` and runs `hako setup`, which downloads a
@@ -143,7 +165,7 @@ Apple's guest init plus alpine. Everything lives under `~/.hako`.
 From source, with Xcode 26:
 
 ```bash
-git clone https://github.com/las7/hakovm && cd hakovm
+git clone https://github.com/las7/HakoVM && cd hakovm
 make install          # build, sign with the virtualization entitlement, copy to ~/.local/bin
 hako setup
 ```
@@ -163,6 +185,8 @@ See the [roadmap](docs/roadmap.md) for order and status.
 | Topic | Link |
 |---|---|
 | Architecture | [docs/architecture.md](docs/architecture.md) |
+| Using it from agents (CLI JSON, MCP, Claude Code hook) | [docs/agents.md](docs/agents.md) |
+| Security model and red-team results | [docs/security.md](docs/security.md) |
 | Design for AI workloads | [docs/design.md](docs/design.md) |
 | Dependencies: commit, mounts, images | [docs/dependencies.md](docs/dependencies.md) |
 | vs Docker, Apple container, Lima | [docs/comparison.md](docs/comparison.md) |

@@ -1,8 +1,8 @@
 #!/bin/sh
 # HakoVM installer: downloads the latest signed hako release, then runs `hako setup`.
-#   curl -fsSL https://raw.githubusercontent.com/las7/hakovm/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/las7/HakoVM/main/install.sh | sh
 set -eu
-REPO="las7/hakovm"
+REPO="las7/HakoVM"
 BIN_DIR="${HAKO_BIN_DIR:-$HOME/.local/bin}"
 
 [ "$(uname -s)" = "Darwin" ] || { echo "hako needs macOS"; exit 1; }

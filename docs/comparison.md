@@ -83,6 +83,6 @@ which the general tools are trying to be.
 ## Reproduce
 
 ```bash
-git clone https://github.com/las7/hakovm && cd hakovm && make build
+git clone https://github.com/las7/HakoVM && cd hakovm && make build
 bash scripts/isobench.sh      # needs docker, container, lima on PATH for those rows
 ```
