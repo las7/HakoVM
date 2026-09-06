@@ -17,8 +17,8 @@ jobs:
       - name: Swift version
         run: swift --version
       - name: Build
-        run: swift build -c release --product mvm
+        run: swift build -c release --product hako
       - name: Sign
         run: make sign
       - name: Smoke
-        run: .build/release/mvm --help
+        run: .build/release/hako --help

@@ -1,6 +1,6 @@
 # Security
 
-microvm's isolation boundary is a hardware virtual machine created by
+hako's isolation boundary is a hardware virtual machine created by
 Virtualization.framework. The guest shares no kernel with the host and has no
 network device by default.
 

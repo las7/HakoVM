@@ -1,4 +1,4 @@
-# microvm
+# hako
 
 Firecracker-style microVM runtime for macOS, built on Apple's Containerization
 framework. Purpose: disposable, hardware-isolated sandboxes for AI agent
@@ -7,19 +7,19 @@ workloads. Swift 6, Apple Silicon, macOS 26+.
 ## Architecture
 
 ```
-Sources/mvm/
-  MVM.swift    # ArgumentParser CLI: Setup, Pull, Run, Bench
+Sources/hako/
+  Hako.swift    # ArgumentParser CLI: Setup, Pull, Run, Bench
   Env.swift    # Env (paths, ContainerManager factory), BufferWriter,
                # HandleWriter (Writer impls), Clock
 signing/vz.entitlements   # com.apple.security.virtualization
 kernel/vmlinux-arm64      # gitignored; Kata 3.17.0 kernel
 docs/                     # architecture, design, performance, comparison, roadmap
-hooks/claude-code-bash.py # PreToolUse hook: Bash → mvm run
+hooks/claude-code-bash.py # PreToolUse hook: Bash → hako run
 scripts/isobench.sh       # cross-runtime benchmark (docker/container/lima)
 install.sh                # curl | sh installer, pulls latest GitHub release
 ```
 
-Stack: mvm → Containerization (ContainerManager, LinuxContainer, exec over
+Stack: hako → Containerization (ContainerManager, LinuxContainer, exec over
 vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
 `ghcr.io/apple/containerization/vminit:<framework version>`; no Linux build.
 
@@ -35,7 +35,7 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
 - Short image names are normalized Docker-style in `Env.normalize`
   (`python:3.12-alpine` → `docker.io/library/python:3.12-alpine`). The
   framework rejects unqualified refs.
-- `mvm setup` downloads the Kata tarball and extracts the whole
+- `hako setup` downloads the Kata tarball and extracts the whole
   `kata-containers/` dir; `vmlinux.container` is a relative symlink, so
   extracting it alone yields a dangling link.
 - `hooks/claude-code-bash.py` is a PreToolUse hook returning `updatedInput`;
@@ -48,8 +48,8 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
 
 ```bash
 make build
-.build/release/mvm bench --execs 20         # boot ~300ms, exec ~10ms expected
-.build/release/mvm run --mount /tmp/x:/work -- /bin/sh -c 'ls /work'
+.build/release/hako bench --execs 20         # boot ~300ms, exec ~10ms expected
+.build/release/hako run --mount /tmp/x:/work -- /bin/sh -c 'ls /work'
 ```
 
 There are no unit tests yet. `bench` is the regression check; record numbers

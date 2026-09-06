@@ -10,11 +10,11 @@ The current working directory is mounted read-write at the same path inside
 the guest, so relative paths and absolute paths within the project both work.
 Nothing else on the host is visible. Environment knobs:
 
-  MVM_BIN      path to mvm            (default: mvm on PATH, else ~/microvm/.build/release/mvm)
-  MVM_IMAGE    guest image            (default: docker.io/library/alpine:3.20)
-  MVM_NETWORK  "1" to give the guest a NAT interface (default: off)
-  MVM_MOUNT    extra host:guest mounts, comma separated
-  MVM_MEMORY   MiB                    (default: 1024)
+  HAKO_BIN      path to hako            (default: hako on PATH, else ~/hako/.build/release/hako)
+  HAKO_IMAGE    guest image            (default: docker.io/library/alpine:3.20)
+  HAKO_NETWORK  "1" to give the guest a NAT interface (default: off)
+  HAKO_MOUNT    extra host:guest mounts, comma separated
+  HAKO_MEMORY   MiB                    (default: 1024)
 """
 import json, os, shlex, shutil, sys
 
@@ -24,14 +24,14 @@ if data.get("tool_name") != "Bash":
 cmd = data.get("tool_input", {}).get("command", "")
 cwd = data.get("cwd") or os.getcwd()
 
-mvm = os.environ.get("MVM_BIN") or shutil.which("mvm") or os.path.expanduser("~/microvm/.build/release/mvm")
-argv = [mvm, "run",
-        "--image", os.environ.get("MVM_IMAGE", "docker.io/library/alpine:3.20"),
-        "--memory", os.environ.get("MVM_MEMORY", "1024"),
+hako = os.environ.get("HAKO_BIN") or shutil.which("hako") or os.path.expanduser("~/hako/.build/release/hako")
+argv = [hako, "run",
+        "--image", os.environ.get("HAKO_IMAGE", "docker.io/library/alpine:3.20"),
+        "--memory", os.environ.get("HAKO_MEMORY", "1024"),
         "--mount", f"{cwd}:{cwd}", "--cwd", cwd]
-if os.environ.get("MVM_NETWORK") == "1":
+if os.environ.get("HAKO_NETWORK") == "1":
     argv.append("--network")
-for m in filter(None, os.environ.get("MVM_MOUNT", "").split(",")):
+for m in filter(None, os.environ.get("HAKO_MOUNT", "").split(",")):
     argv += ["--mount", m]
 argv += ["--", "/bin/sh", "-c", cmd]
 

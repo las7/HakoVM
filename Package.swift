@@ -2,7 +2,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "microvm",
+    name: "hako",
     platforms: [.macOS("26.0")],
     dependencies: [
         .package(url: "https://github.com/apple/containerization.git", exact: "0.44.0"),
@@ -11,7 +11,7 @@ let package = Package(
     ],
     targets: [
         .executableTarget(
-            name: "mvm",
+            name: "hako",
             dependencies: [
                 .product(name: "Containerization", package: "containerization"),
                 .product(name: "ContainerizationOCI", package: "containerization"),

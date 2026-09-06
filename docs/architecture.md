@@ -1,10 +1,10 @@
 # Architecture
 
-microvm is three layers. Two of them are Apple's.
+hako is three layers. Two of them are Apple's.
 
 ```
 ┌──────────────────────────────────────────────┐
-│ mvm (this repo, Swift)                       │
+│ hako (this repo, Swift)                       │
 │   CLI · bench · (soon) pool · socket API     │
 ├──────────────────────────────────────────────┤
 │ Containerization framework (Apple, Swift)    │
@@ -36,14 +36,14 @@ microvm is three layers. Two of them are Apple's.
    `console=hvc0 tsc=reliable panic=0 init=/sbin/vminitd ro rootfstype=ext4 root=/dev/vda`.
 5. `vminitd` mounts the rootfs, sets up the container's mount namespace, and
    opens a gRPC server on vsock. The host connects and starts the container's
-   init process, which in mvm is a placeholder `sleep infinity`.
+   init process, which in hako is a placeholder `sleep infinity`.
 6. `exec()` calls spawn processes through that same gRPC channel. Stdout and
    stderr stream back over vsock; exit status is returned by `wait()`.
 
 ## Host filesystem layout
 
 ```
-~/microvm/
+~/hako/
   kernel/vmlinux-arm64      # you provide this
   store/                    # image store (OCI blobs, unpacked ext4, initfs)
 ```

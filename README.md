@@ -1,5 +1,5 @@
 <p align="center">
-  <h1 align="center">microvm</h1>
+  <h1 align="center">hako</h1>
 </p>
 
 <p align="center">
@@ -7,8 +7,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/las7/microvm/actions"><img src="https://github.com/las7/microvm/actions/workflows/build.yml/badge.svg" alt="Build"></a>
-  <a href="https://github.com/las7/microvm/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License"></a>
+  <a href="https://github.com/las7/hako/actions"><img src="https://github.com/las7/hako/actions/workflows/build.yml/badge.svg" alt="Build"></a>
+  <a href="https://github.com/las7/hako/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License"></a>
   <img src="https://img.shields.io/badge/platform-macOS%2026%20%7C%20Apple%20Silicon-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/swift-6.0-orange" alt="Swift">
 </p>
@@ -22,12 +22,12 @@ commands in it at ~10 ms each, throw it away. No daemon, no Docker, no root.
 The guest has no network card unless you give it one.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/las7/microvm/main/install.sh | sh
-mvm run --mount $PWD:/work --cwd /work -- python3 -c 'print("hello from a VM")'
+curl -fsSL https://raw.githubusercontent.com/las7/hako/main/install.sh | sh
+hako run --mount $PWD:/work --cwd /work -- python3 -c 'print("hello from a VM")'
 ```
 
 ```
-$ mvm bench
+$ hako bench
 rootfs prepare : 42 ms
 boot to init   : 310 ms
 exec p50/p90   : 11 / 12 ms  (n=20)
@@ -46,11 +46,11 @@ Firecracker needs KVM, so it does not run on a Mac. Docker Desktop, OrbStack
 and Lima give you one big shared VM. Apple's `container` CLI is close, but it
 is a general container tool with a daemon and a network stack you may not want.
 
-microvm is a thin Swift runtime on Apple's open-source
+hako is a thin Swift runtime on Apple's open-source
 [Containerization](https://github.com/apple/containerization) framework, shaped
 for one job: giving an AI agent a disposable machine it cannot escape from.
 
-| | Docker / OrbStack | Apple `container` | microvm |
+| | Docker / OrbStack | Apple `container` | hako |
 |---|---|---|---|
 | Isolation boundary | shared kernel | per-container VM | per-sandbox VM |
 | Boot from OCI image | n/a | ~0.9 s | ~0.3 s |
@@ -66,7 +66,7 @@ for one job: giving an AI agent a disposable machine it cannot escape from.
 - **Shares host directories** into the guest with virtiofs, read-write.
 - **No NIC by default.** Loopback only. Host access is exactly the mounts you declare.
   `--network` opts one run into a NAT interface.
-- **No daemon, no root.** One signed binary. Images cache under `~/microvm/store`.
+- **No daemon, no root.** One signed binary. Images cache under `~/hako/store`.
 - **Claude Code hook** that routes every Bash call into a VM with only the project mounted.
 
 ## Using it for AI work
@@ -75,7 +75,7 @@ for one job: giving an AI agent a disposable machine it cannot escape from.
 The guest cannot reach the network or any host path you did not mount.
 
 ```bash
-mvm run --image python:3.12-alpine --mount ./out:/work --cwd /work -- python3 /work/task.py
+hako run --image python:3.12-alpine --mount ./out:/work --cwd /work -- python3 /work/task.py
 echo "exit=$?"; cat out/result.json
 ```
 
@@ -83,9 +83,9 @@ echo "exit=$?"; cat out/result.json
 `--network` into a mounted directory, then every later run reuses it offline:
 
 ```bash
-mvm run --network --image python:3.12-alpine --mount ./venv:/venv --mount ~/.cache/pip:/root/.cache/pip \
+hako run --network --image python:3.12-alpine --mount ./venv:/venv --mount ~/.cache/pip:/root/.cache/pip \
   -- /bin/sh -c 'python3 -m venv /venv && /venv/bin/pip install requests rich'
-mvm run --image python:3.12-alpine --mount ./venv:/venv --mount .:/work --cwd /work -- /venv/bin/python main.py
+hako run --image python:3.12-alpine --mount ./venv:/venv --mount .:/work --cwd /work -- /venv/bin/python main.py
 ```
 
 Same pattern works for `npm` with `node_modules`, `cargo` with `target`, `apk`
@@ -98,30 +98,30 @@ also works with any registry. Commit/fork of a prepared rootfs is on the
 
 ```json
 {"hooks": {"PreToolUse": [{"matcher": "Bash",
-  "hooks": [{"type": "command", "command": "python3 ~/microvm/hooks/claude-code-bash.py"}]}]}}
+  "hooks": [{"type": "command", "command": "python3 ~/hako/hooks/claude-code-bash.py"}]}]}}
 ```
 
 The project directory is mounted at the same path, so the agent's relative and
-absolute paths keep working. `MVM_IMAGE`, `MVM_NETWORK=1` and `MVM_MOUNT`
+absolute paths keep working. `HAKO_IMAGE`, `HAKO_NETWORK=1` and `HAKO_MOUNT`
 tune it. Round trip per command is about 0.7 s including the boot; a warm pool
 is next on the roadmap to bring that to the exec latency.
 
-**Agent SDK / any language.** Shell out to `mvm run`. Exit code and stdio are
+**Agent SDK / any language.** Shell out to `hako run`. Exit code and stdio are
 passed through unchanged. A Unix-socket API with `acquire`/`exec`/`release` is
 the next milestone.
 
 ## CLI
 
 ```bash
-mvm setup                                 # one-time: kernel + guest init + alpine
-mvm pull [image]                          # cache an image for offline boots
-mvm run [opts] -- <cmd...>                # fresh VM, run one command, destroy
-mvm run --image python:3.12-alpine -- ... # any OCI image; short names resolve like Docker
-mvm run --mount /host/dir:/work -- ...    # share a directory (repeatable)
-mvm run --network -- ...                  # give this run a NAT interface
-mvm run --cpus 1 --memory 256 -- ...      # size the VM
-mvm run --kernel-arg quiet -- ...         # extra kernel command line
-mvm bench [--execs N]                     # boot / exec / stop timings
+hako setup                                 # one-time: kernel + guest init + alpine
+hako pull [image]                          # cache an image for offline boots
+hako run [opts] -- <cmd...>                # fresh VM, run one command, destroy
+hako run --image python:3.12-alpine -- ... # any OCI image; short names resolve like Docker
+hako run --mount /host/dir:/work -- ...    # share a directory (repeatable)
+hako run --network -- ...                  # give this run a NAT interface
+hako run --cpus 1 --memory 256 -- ...      # size the VM
+hako run --kernel-arg quiet -- ...         # extra kernel command line
+hako bench [--execs N]                     # boot / exec / stop timings
 ```
 
 ## Install
@@ -129,24 +129,24 @@ mvm bench [--execs N]                     # boot / exec / stop timings
 Apple Silicon and macOS 26 or later. No sudo, no developer account.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/las7/microvm/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/las7/hako/main/install.sh | sh
 ```
 
-That drops `mvm` in `~/.local/bin` and runs `mvm setup`, which downloads a
+That drops `hako` in `~/.local/bin` and runs `hako setup`, which downloads a
 Linux kernel from the Kata Containers project and caches Apple's guest init
 plus alpine. About 300 MB of downloads, once.
 
 From source, with Xcode 26:
 
 ```bash
-git clone https://github.com/las7/microvm && cd microvm
+git clone https://github.com/las7/hako && cd microvm
 make install          # build, sign with the virtualization entitlement, copy to ~/.local/bin
-mvm setup
+hako setup
 ```
 
 ## Where it is going
 
-microvm is being built around six agent workloads: coding-agent shell, code
+hako is being built around six agent workloads: coding-agent shell, code
 interpreter, parallel fan-out, browser agent, eval runs, and hosting untrusted
 MCP servers. The [design doc](docs/design.md) describes the primitives that
 serve them: profiles, warm pools, host-terminated egress with hostname

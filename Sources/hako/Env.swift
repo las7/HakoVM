@@ -4,16 +4,16 @@ import ContainerizationOCI
 import Foundation
 import Logging
 
-/// Where mvm keeps everything on the host.
+/// Where hako keeps everything on the host.
 enum Env {
-    static let root = URL(fileURLWithPath: NSHomeDirectory()).appending(path: "microvm")
+    static let root = URL(fileURLWithPath: NSHomeDirectory()).appending(path: "hako")
     static let store = root.appending(path: "store")
     static let kernelPath = root.appending(path: "kernel/vmlinux-arm64")
     /// Prebuilt guest init published by Apple for this framework version.
     static let initImage = "ghcr.io/apple/containerization/vminit:0.44.0"
 
     static func makeLogger(verbose: Bool) -> Logger {
-        var log = Logger(label: "mvm")
+        var log = Logger(label: "hako")
         log.logLevel = verbose ? .debug : .warning
         return log
     }
@@ -22,7 +22,7 @@ enum Env {
     /// no vmnet, no extra entitlement, guest has no NIC.
     static func manager(logger: Logger, extraKernelArgs: [String] = [], network: Bool = false) async throws -> ContainerManager {
         guard FileManager.default.fileExists(atPath: kernelPath.path) else {
-            throw ValidationError("no kernel at \(kernelPath.path). Run `mvm setup` first.")
+            throw ValidationError("no kernel at \(kernelPath.path). Run `hako setup` first.")
         }
         var kernel = Kernel(path: kernelPath, platform: .linuxArm)
         kernel.commandLine.kernelArgs.append(contentsOf: extraKernelArgs)

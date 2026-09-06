@@ -69,5 +69,5 @@ is the design.
 
 ```bash
 make build
-.build/release/mvm bench --cpus 1 --memory 256 --execs 50
+.build/release/hako bench --cpus 1 --memory 256 --execs 50
 ```

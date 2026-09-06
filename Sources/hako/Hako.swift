@@ -5,9 +5,9 @@ import Foundation
 import Logging
 
 @main
-struct MVM: AsyncParsableCommand {
+struct Hako: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
-        commandName: "mvm",
+        commandName: "hako",
         abstract: "microVM runtime for AI workloads on macOS",
         subcommands: [Setup.self, Run.self, Bench.self, Pull.self]
     )
@@ -35,7 +35,7 @@ struct Setup: AsyncParsableCommand {
         try fm.createDirectory(at: Env.kernelPath.deletingLastPathComponent(), withIntermediateDirectories: true)
         if force || !fm.fileExists(atPath: Env.kernelPath.path) {
             print("Downloading kernel (Kata Containers 3.17.0, arm64)...")
-            let tmp = fm.temporaryDirectory.appending(path: "mvm-kata-\(UUID().uuidString)")
+            let tmp = fm.temporaryDirectory.appending(path: "hako-kata-\(UUID().uuidString)")
             try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
             defer { try? fm.removeItem(at: tmp) }
             let tarball = tmp.appending(path: "kata.tar.xz")
@@ -62,7 +62,7 @@ struct Setup: AsyncParsableCommand {
             _ = try await store.get(reference: ref, pull: true)
             print("cached \(ref) (\(Int(c.ms)) ms)")
         }
-        print("Ready. Try: mvm run -- uname -a")
+        print("Ready. Try: hako run -- uname -a")
     }
 }
 
@@ -87,7 +87,7 @@ struct Run: AsyncParsableCommand {
     func run() async throws {
         let log = Env.makeLogger(verbose: opts.verbose)
         var mgr = try await Env.manager(logger: log, extraKernelArgs: opts.kernelArg, network: opts.network)
-        let id = "mvm-\(UUID().uuidString.prefix(8).lowercased())"
+        let id = "hako-\(UUID().uuidString.prefix(8).lowercased())"
 
         let container = try await mgr.create(
             id, reference: Env.normalize(opts.image),
