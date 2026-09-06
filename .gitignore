@@ -1,0 +1,3 @@
+.build/
+store/
+kernel/vmlinux-arm64

@@ -1,0 +1,12 @@
+BIN := .build/release/mvm
+
+.PHONY: build sign run clean
+build:
+	swift build -c release --product mvm
+	$(MAKE) sign
+
+sign:
+	codesign --force --sign - --timestamp=none --entitlements=signing/vz.entitlements $(BIN)
+
+clean:
+	rm -rf .build
