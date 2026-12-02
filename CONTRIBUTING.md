@@ -14,6 +14,11 @@ for anything that boots a VM. CI compiles and runs the unit tests; GitHub's
 runners cannot boot VMs, so run `make redteam` locally for changes to the
 sandbox, the share guard, the MCP server or the hook, and say so in the PR.
 
+CI makes one debug build, with the dependencies cached, and runs only when
+Swift sources change; Python files get a separate short check. The optimised
+build is first made by the release workflow, so run `make build` before you
+tag a release.
+
 Use a scratch data directory while developing: `HAKO_HOME=/path/.hako`.
 
 ## Layout

@@ -82,8 +82,9 @@ make redteam                                 # security checks on real VMs (need
 HAKO_HOME=/some/scratch/.hako .build/release/hako ...   # never test against a real ~/.hako
 ```
 
-Record `hako bench` numbers in PRs touching boot or exec. CI compiles and runs
-the unit tests; it cannot boot VMs.
+Record `hako bench` numbers in PRs touching boot or exec. CI compiles (debug,
+dependencies cached) and runs the unit tests; it cannot boot VMs. The release
+build is first made when a tag is pushed, so run `make build` before tagging.
 
 ## Reference source
 
