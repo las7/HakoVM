@@ -12,7 +12,7 @@ struct Hako: AsyncParsableCommand {
         commandName: "hako",
         abstract: "microVM runtime for AI workloads on macOS",
         version: Env.version,
-        subcommands: [Setup.self, Run.self, Pull.self, Commit.self, Mcp.self, Bench.self, Gc.self, Info.self]
+        subcommands: [Setup.self, Run.self, Up.self, Exec.self, Down.self, Ps.self, Pull.self, Commit.self, Mcp.self, Bench.self, Gc.self, Info.self, Hold.self]
     )
 }
 
@@ -176,7 +176,21 @@ struct Run: AsyncParsableCommand {
 
 /// Manage committed rootfs images.
 struct Commit: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(abstract: "List or remove committed rootfs images", subcommands: [List.self, Remove.self], defaultSubcommand: List.self)
+    static let configuration = CommandConfiguration(abstract: "List, save or remove committed rootfs images", subcommands: [List.self, Save.self, Remove.self], defaultSubcommand: List.self)
+    struct Save: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(commandName: "save", abstract: "Save the disk of a running `hako up` sandbox as a commit, without stopping it")
+        @Argument(help: "Sandbox name") var sandbox: String
+        @Argument(help: "Commit name") var name: String
+        @Flag(name: .long, help: "Replace an existing commit of that name") var force = false
+        func run() async throws {
+            try await cli {
+                try CommitName.validate(name)
+                let reply = try Holders.request(sandbox, ["op": "snapshot", "name": name, "overwrite": force])
+                if let e = reply["error"] as? String { throw HakoError(e) }
+                warn("committed \(name)")
+            }
+        }
+    }
     struct List: AsyncParsableCommand {
         static let configuration = CommandConfiguration(commandName: "ls")
         func run() async throws {
