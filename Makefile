@@ -1,12 +1,15 @@
 BIN := .build/release/hako
 
-.PHONY: build sign run clean
+.PHONY: build sign test bench install clean
 build:
 	swift build -c release --product hako
 	$(MAKE) sign
 
 sign:
 	codesign --force --sign - --timestamp=none --entitlements=signing/vz.entitlements $(BIN)
+
+test:
+	swift test
 
 clean:
 	rm -rf .build

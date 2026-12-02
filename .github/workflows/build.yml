@@ -7,8 +7,8 @@ on:
 
 jobs:
   build:
-    # Compiles and signs only. GitHub's macOS runners are themselves VMs and
-    # cannot boot nested Virtualization.framework guests.
+    # Compiles, signs and runs the unit tests. GitHub's macOS runners are
+    # themselves VMs and cannot boot nested Virtualization.framework guests.
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
@@ -16,6 +16,8 @@ jobs:
         run: sudo xcode-select -s /Applications/Xcode_26.app || true
       - name: Swift version
         run: swift --version
+      - name: Unit tests
+        run: swift test
       - name: Build
         run: swift build -c release --product hako
       - name: Sign
