@@ -82,15 +82,3 @@ enum Sandbox {
         return result
     }
 }
-
-extension Sandbox {
-    /// The 0.3 entry point, kept so the existing MCP server builds unchanged.
-    /// It goes away with the MCP rewrite in the next change.
-    static func run(
-        opts: CommonOptions, cwd: String, command: [String], env: [String] = [],
-        timeout: Int?, commit: String?, stream: Bool
-    ) async throws -> RunResult {
-        try await run(spec: try opts.spec(), request: ExecRequest(argv: command, cwd: cwd, env: env, timeout: timeout),
-                      commit: commit, stream: stream)
-    }
-}
