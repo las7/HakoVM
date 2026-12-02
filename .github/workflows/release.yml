@@ -5,15 +5,25 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   release:
     runs-on: macos-26
+    permissions:
+      contents: write        # create the release
+      id-token: write        # sign the build attestation
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Select Xcode
         run: sudo xcode-select -s /Applications/Xcode_26.app || true
+      - name: Tag matches the version in the source
+        run: grep -q "static let version = \"${GITHUB_REF_NAME#v}\"" Sources/hako/Env.swift
+      - name: Unit tests
+        run: swift test
       - name: Build
         run: swift build -c release --product hako
       - name: Sign
@@ -22,10 +32,15 @@ jobs:
         run: |
           mkdir -p dist/pkg
           cp .build/release/hako signing/vz.entitlements dist/pkg/
-          tar -C dist/pkg -czf "dist/hako-${GITHUB_REF_NAME}-arm64.tar.gz" hako vz.entitlements
-          shasum -a 256 "dist/hako-${GITHUB_REF_NAME}-arm64.tar.gz" > "dist/hako-${GITHUB_REF_NAME}-arm64.tar.gz.sha256"
+          cd dist
+          tar -C pkg -czf "hako-${GITHUB_REF_NAME}-arm64.tar.gz" hako vz.entitlements
+          shasum -a 256 "hako-${GITHUB_REF_NAME}-arm64.tar.gz" > "hako-${GITHUB_REF_NAME}-arm64.tar.gz.sha256"
+      - name: Attest
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: dist/hako-${{ github.ref_name }}-arm64.tar.gz
       - name: Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             dist/hako-${{ github.ref_name }}-arm64.tar.gz

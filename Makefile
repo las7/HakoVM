@@ -1,6 +1,6 @@
 BIN := .build/release/hako
 
-.PHONY: build sign test bench install clean
+.PHONY: build sign test redteam bench install clean
 build:
 	swift build -c release --product hako
 	$(MAKE) sign
@@ -10,6 +10,11 @@ sign:
 
 test:
 	swift test
+	python3 hooks/test_hook.py
+
+# Needs a Mac that can boot VMs and a `py-deps` commit; see the script header.
+redteam: build
+	HAKO_BIN=$(CURDIR)/$(BIN) scripts/redteam.sh
 
 clean:
 	rm -rf .build
