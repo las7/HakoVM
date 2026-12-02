@@ -65,7 +65,7 @@ out=$($B run --lean --fs-size 256 -- /bin/sh -c 'dd if=/dev/zero of=/big bs=1M c
 check "G5 the guest disk is capped" 'echo "$out" | grep -qi "no space"' "$out"
 
 s=$(date +%s); out=$($B run --lean --timeout 4 --json -- /bin/sh -c 'f(){ f|f& }; f; while true; do :; done'); e=$(date +%s)
-check "G6 a fork bomb is stopped at the timeout and reported as one" '[ $((e-s)) -le 12 ] && echo "$out" | grep -q "\"timedOut\":true"' "$((e-s)) s"
+check "G6 a fork bomb is stopped at the timeout and reported as one" '[ $((e-s)) -le 12 ] && echo "$out" | grep -q "\"timedOut\":true"' "$((e-s)) s :: $(echo "$out" | cut -c1-300)"
 
 if have_py; then
   $B run --lean --memory 256 --from py-deps -- python3 -c 'bytearray(2*1024**3)' >/dev/null 2>&1; rc=$?
