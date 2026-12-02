@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `hako run -t` attaches your terminal to the command, for an interactive
+  shell. The guest's window size follows yours, Ctrl-C goes to the guest, and
+  your terminal is put back however hako ends. Output passes a filter that
+  keeps cursor control and drops clipboard writes, titles and terminal queries
+  (`--raw` turns it off).
+- `--privileged` (run, up): all Linux capabilities in the guest, for example to
+  run `dockerd`.
+- `--systemd` (run, up): boots systemd as the guest's main process and waits
+  for it, so `systemctl` and services such as Docker work. See
+  [docs/systemd-docker.md](docs/systemd-docker.md).
+
+These options are command-line only; the MCP server rejects them. Contributed
+by Reski Rukmantiyo (#2).
+
 ## 0.4.0
 
 A security and reliability release with new ways to use a VM. Read "Changed
