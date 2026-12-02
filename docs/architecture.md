@@ -57,7 +57,8 @@ sequenceDiagram
    `console=hvc0 tsc=reliable panic=0 init=/sbin/vminitd ro rootfstype=ext4 root=/dev/vda`.
 5. `vminitd` mounts the rootfs, sets up the container's mount namespace, and
    opens a gRPC server on vsock. The host connects and starts the container's
-   init process, which in hako is a placeholder `sleep infinity`.
+   init process, which in hako is a placeholder `sleep infinity`, or systemd
+   with `--systemd` ([systemd-docker.md](systemd-docker.md)).
 6. `exec()` calls spawn processes through that same gRPC channel. Stdout and
    stderr stream back over vsock; exit status is returned by `wait()`.
 
