@@ -77,6 +77,8 @@ flowchart LR
   `--network` opts one run into a NAT interface.
 - **No daemon, no root.** One signed binary. Images cache under `~/.hako/store`.
 - **Claude Code hook** that routes every Bash call into a VM with only the project mounted.
+- **Interactive shells.** `-t` attaches your terminal to the guest process, so you can work in `bash` inside the VM.
+- **systemd inside the VM.** `--systemd` boots `/sbin/init` as the guest's main process, so `systemctl` works and services such as Docker run as they do on a normal Linux host.
 
 ## Using it for AI work
 
@@ -130,6 +132,72 @@ object with stdout, stderr, exit code and timings. See
 [docs/agents.md](docs/agents.md) for all four integration paths and the
 patterns that work.
 
+## systemd and Docker inside the VM
+
+By default the guest's main process is `sleep infinity`, so there is no
+`systemctl`. With `--systemd`, hako boots systemd instead:
+
+- It starts `/sbin/init` as the guest's main process.
+- It turns on everything `--privileged` turns on: all Linux capabilities, and no masked or read-only `/proc` paths.
+- It mounts tmpfs on `/run`, `/run/lock` and `/tmp`, and sets `container=hako`.
+- It waits until systemd reports that boot is finished, then runs your command.
+
+The VM is still the isolation boundary. `--privileged` gives root more power
+only inside the guest.
+
+The image must contain systemd. If it does not, hako stops with:
+`--systemd: image has no systemctl; install systemd and systemd-sysv first`.
+Booting systemd adds about 1.5 to 6.5 seconds to each run, so use the flag only
+when you need services.
+
+### Create a hako with systemd
+
+Official OCI images such as `ubuntu:26.04` do not include systemd. Install it
+once and save the result as a commit. This example also installs Docker and
+creates a `ubuntu` user with passwordless `sudo`:
+
+```bash
+hako run --network --privileged --fs-size 8192 --memory 2048 \
+  --image ubuntu:26.04 --commit u26-systemd -- /bin/bash -c '
+set -e
+export DEBIAN_FRONTEND=noninteractive
+apt-get -o Acquire::Retries=5 update -qq
+apt-get -o Acquire::Retries=5 install -y -qq systemd systemd-sysv dbus sudo docker.io >/dev/null
+id ubuntu >/dev/null 2>&1 || useradd -m -s /bin/bash ubuntu
+echo "ubuntu ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/ubuntu
+chmod 440 /etc/sudoers.d/ubuntu
+usermod -aG docker ubuntu
+apt-get clean'
+hako commit ls     # u26-systemd should be listed
+```
+
+The commit is saved only if the command exits 0. If `apt-get` fails because
+of a network problem, run the command again.
+
+### Enter it from the CLI
+
+Start an interactive shell as the `ubuntu` user:
+
+```bash
+hako run -t --systemd --network --memory 2048 --from u26-systemd -- su - ubuntu
+```
+
+Inside the VM, use `systemctl` as on any Ubuntu host:
+
+```bash
+sudo systemctl enable --now docker
+systemctl is-active docker        # active
+docker run --rm hello-world
+exit                              # destroys the VM
+```
+
+To get a root shell instead, use `-- /bin/bash` in place of `-- su - ubuntu`.
+
+Each run starts from a fresh copy of the commit. Changes made inside the VM,
+including enabled services and pulled Docker images, are lost on `exit`.
+To keep a change, make it in a run that has `--commit NAME`, then use
+`--from NAME`. The commit is saved only if that run exits 0.
+
 ## CLI
 
 ```bash
@@ -144,6 +212,9 @@ hako run --from NAME -- ...               # boot a clone of a commit
 hako commit ls | hako commit rm NAME      # manage commits
 hako run --json --timeout 60 -- ...       # machine-readable result, kill after 60 s (exit 124)
 hako run --lean -- ...                    # minimal guest mounts, no VM overhead: ~30 ms faster
+hako run -t -- /bin/bash                  # interactive shell inside the VM
+hako run --privileged -- ...              # all capabilities in the guest (e.g. dockerd)
+hako run --systemd --from NAME -- ...     # boot systemd as the guest's main process; systemctl works
 hako mcp [--allow-network] [--allow-mounts]  # MCP tool server on stdio
 hako run --cpus 1 --memory 256 -- ...      # size the VM
 hako run --kernel-arg quiet -- ...         # extra kernel command line
