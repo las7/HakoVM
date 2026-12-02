@@ -68,6 +68,22 @@ enum Sandbox {
             trace("hard stop done: \(ok != nil)")
         }
 
+        if opts.systemd {
+            trace("waiting for systemd")
+            let ready = await withDeadline(30, {
+                let p = try await container.exec("systemd-ready") { c in
+                    c.arguments = ["/bin/sh", "-c", "command -v systemctl >/dev/null || exit 127; until [ -S /run/systemd/private ]; do sleep 0.05; done; systemctl is-system-running --wait >/dev/null 2>&1; exit 0"]
+                    c.capabilities = .allCapabilities
+                }
+                try await p.start()
+                let st = try await p.wait()
+                try await p.delete()
+                return st.exitCode
+            }, onExpire: {})
+            if ready == 127 { throw ValidationError("--systemd: image has no systemctl; install systemd and systemd-sysv first") }
+            trace("systemd ready=\(ready.map(String.init) ?? "timeout")")
+        }
+
         let out = BufferWriter(), err = BufferWriter()
         let argv = command.first == "--" ? Array(command.dropFirst()) : command
         let term: Terminal? = tty ? try Terminal.current : nil
@@ -75,6 +91,7 @@ enum Sandbox {
             p.arguments = argv
             p.workingDirectory = cwd
             p.environmentVariables += env
+            if opts.allCapabilities { p.capabilities = .allCapabilities }
             if let term {
                 p.setTerminalIO(terminal: term)
             } else {

@@ -27,6 +27,10 @@ struct CommonOptions: ParsableArguments {
     @Option(name: .long, help: "Boot from a committed rootfs instead of --image") var from: String?
     @Option(name: .long, help: "Kernel path (default ~/.hako/kernel/vmlinux-arm64)") var kernel: String?
     @Flag(name: .long, help: "Lean guest: no VM overhead cores/memory, minimal mounts, no masked paths") var lean = false
+    @Flag(name: .long, help: "All Linux capabilities, no masked or read-only /proc paths (e.g. to run dockerd). The VM stays the isolation boundary") var privileged = false
+    @Flag(name: .long, help: "Boot /sbin/init (systemd) as the guest's main process so systemctl works. Implies --privileged; the image must contain systemd") var systemd = false
+
+    var allCapabilities: Bool { privileged || systemd }
 }
 
 extension CommonOptions {
@@ -60,8 +64,19 @@ extension CommonOptions {
     func apply(to cfg: inout LinuxContainer.Configuration) throws {
         cfg.cpus = cpus
         cfg.memoryInBytes = memory.mib()
-        cfg.process.arguments = ["/bin/sh", "-c", "exec sleep infinity"]
-        if network { cfg.dns = DNS(nameservers: ["1.1.1.1", "8.8.8.8"]) }
+        cfg.process.arguments = systemd ? ["/sbin/init"] : ["/bin/sh", "-c", "exec sleep infinity"]
+        if systemd {
+            cfg.process.environmentVariables.append("container=hako")
+            for dir in ["/run", "/run/lock", "/tmp"] {
+                cfg.mounts.append(.any(type: "tmpfs", source: "tmpfs", destination: dir, options: ["nosuid", "nodev", "mode=1777"]))
+            }
+        }
+        if network {
+            // vmnet's gateway runs a DNS forwarder that follows the host's resolver;
+            // public resolvers are only a fallback (some networks block them).
+            let gw = cfg.interfaces.first?.ipv4Gateway.map { "\($0)" }
+            cfg.dns = DNS(nameservers: (gw.map { [$0] } ?? []) + ["1.1.1.1", "8.8.8.8"])
+        }
         if lean {
             cfg.cpuOverhead = 0
             cfg.memoryOverhead = 32.mib()
@@ -71,6 +86,11 @@ extension CommonOptions {
                 .any(type: "devpts", source: "devpts", destination: "/dev/pts", options: ["nosuid", "noexec", "newinstance", "gid=5", "mode=0620", "ptmxmode=0666"]),
                 .any(type: "tmpfs", source: "tmpfs", destination: "/dev/shm", options: ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]),
             ]
+            cfg.maskedPaths = []
+            cfg.readonlyPaths = []
+        }
+        if allCapabilities {
+            cfg.process.capabilities = .allCapabilities
             cfg.maskedPaths = []
             cfg.readonlyPaths = []
         }
