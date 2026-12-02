@@ -1,4 +1,4 @@
-# Security model and red-team results
+# Security model
 
 ## The boundary
 
@@ -7,7 +7,7 @@ flowchart LR
     subgraph host["macOS host (your user, no root)"]
         H1[hako process]
         H2["~/.hako/store/containers/&lt;id&gt;/rootfs.ext4<br/>(private clone)"]
-        H3["shared dirs you passed with --mount"]
+        H3["directories you passed with --mount"]
         H4["everything else on the host"]
     end
     subgraph vm["Virtualization.framework VM"]
@@ -18,65 +18,161 @@ flowchart LR
     H1 -- "vsock: exec, stdio, signals" --> I
     I --> P
     H2 -- "virtio-blk" --> K
-    H3 -- "virtiofs" --> K
+    H3 -- "virtiofs (read-only when :ro)" --> K
     H4 -. "no path" .- vm
     style H4 fill:#eee,stroke:#999,color:#666
 ```
 
-What crosses the line is exactly three things: the vsock control channel to
-the guest agent, the private rootfs block device, and the virtiofs shares you
-named. There is no network device unless you pass `--network`, no serial
-console to a host pty, no clipboard, no shared kernel.
+Three things cross the line: the vsock control channel to the guest agent, the
+private disk, and the directories you named. There is no network device unless
+you pass `--network`, no clipboard, no shared kernel.
 
-A guest process runs as root inside the VM. That is root over a kernel that
-has nothing but a clone of its own disk and the directories you chose.
+## What hako assumes
+
+**Everything inside the VM is hostile.** The command runs as root over its own
+kernel. It can replace any guest binary, lie in its output, and return any exit
+code. hako therefore treats as attacker-controlled:
+
+- stdout, stderr and the exit code;
+- every byte and every file name in a writable share;
+- anything the guest agent reports.
+
+Controls only count when the host enforces them. The ones hako relies on:
+
+| Control | Enforced by |
+|---|---|
+| No host path is visible except the shares | Virtualization.framework |
+| A `:ro` share cannot be written | Virtualization.framework (the share is read-only on the host side, not just mounted read-only in the guest) |
+| No network without `--network` | no network device is attached |
+| Timeouts | host-side deadline, then a stop at the hypervisor |
+| Captured output is bounded | hako, on the host |
+| Links out of a share are removed; protected files are put back | hako, on the host, after the VM has stopped |
+| MCP policy (network, mounts, images, sizes, commit names) | hako, before any VM starts |
+
+## The share guard
+
+A writable share is the one place a guest can leave something behind on your
+Mac. Two kinds of leftovers turn "the agent edited my project" into "code ran
+on my Mac":
+
+1. **Links that point out of the share.** A host tool that later reads or
+   writes through one touches a file the guest never had access to. After each
+   run hako removes every link in a writable share that leads outside it,
+   including links to names that do not exist yet (a later write would create
+   them). Links that stay inside the share are kept.
+
+2. **Files host tools obey without being asked.** `git status` runs the program
+   named by `core.fsmonitor` in `.git/config`; any git command runs
+   `.git/hooks`; editors and agents load project settings. hako records these
+   paths before the VM starts and puts them back after it stops:
+
+   `.git/config`, `.git/config.worktree`, `.git/commondir`, `.git/hooks`,
+   submodule configs and hooks under `.git/modules`, `.git` itself when it is a
+   file, `.claude/settings.json`, `.claude/settings.local.json`, `.mcp.json`,
+   `.vscode/settings.json`, `.vscode/tasks.json`, `.cursor/mcp.json`.
+
+   Edits to `.git/config` that cannot run anything are kept, so ordinary git
+   use in the guest works: branch tracking (`branch.*.remote`, `merge`,
+   `rebase`), `user.name` and `user.email`, and what `git init` writes. A
+   config hako cannot parse with certainty is treated as dangerous.
+
+   Whatever hako replaces is copied to `~/.hako/quarantine/<time>-<id>/` first
+   (without execute bits), so nothing is lost if the change was yours, and you
+   can read what the guest tried to plant. `hako gc --quarantine` clears it.
+
+Add paths with `--protect PATH` (relative to the share), for example files that
+steer agents (`CLAUDE.md`, `AGENTS.md`) or that your tools run (`.envrc`). Turn
+the guard off with `--no-protect`.
+
+The guard has limits. Read them before relying on it:
+
+- **It acts when the VM stops, not while it runs.** A host tool that reads a
+  protected file during the run sees what the guest wrote. An editor that
+  polls `git status` every few seconds is such a tool. For a persistent
+  sandbox (`hako up`, MCP `sandbox_start`) "during the run" means until
+  `hako down`. If that matters, share the project `:ro`.
+- **It covers each share's top level.** A repository nested deeper in the
+  share is not covered unless you add it with `--protect sub/.git/config`.
+- **It does not judge your code.** A guest can edit `Makefile`,
+  `package.json` or a test file, and you may run them later. That is what a
+  writable share is. Review what an agent changed before you run it; `git diff`
+  shows everything outside `.git`.
+
+Sharing your home directory, a parent of it, or `/` read-write is refused by
+the MCP server and the Claude Code hook, and warned about by the CLI: the guest
+would get your SSH keys and shell startup files.
 
 ## What was tested
 
-All tests run against v0.3.0 on macOS 26.4, M4. Scripted in
-`scripts/redteam.sh`.
+Run on an M4, macOS 27.3, Containerization 0.58.0. `scripts/redteam.sh` repeats
+the scripted checks and exits non-zero on any failure (`make redteam`); 15 of 15
+pass on 0.4.0, and 6 of them fail on 0.3.0.
 
-### From inside the guest
+### Found in 0.3.0 and fixed in 0.4.0
+
+| # | What an attacker in the guest (or a model driving the MCP server) could do | Fix |
+|---|---|---|
+| S1 | **Run code on the Mac through the project's git config.** With a writable project share (the Claude Code hook's default), a command in the VM appended `core.fsmonitor` to `.git/config`; the next `git status` on the host ran the planted script as the user. Hooks and tool settings worked the same way. | The share guard above. |
+| S2 | **Redirect a later host write.** Links to files that did not exist yet survived the post-run sweep when the share was outside `/tmp` and `/var`, so a host tool writing "into the project" created a file elsewhere. | Links are resolved the way the kernel resolves them, including a missing tail. |
+| S3 | **Exhaust host memory.** Captured output was unbounded: a guest printing 400 MB grew the hako process to 1.5 GB. | Output is capped (8 MiB for `--json`, 256 KiB per stream for MCP, both adjustable); the first and last halves are kept and the gap is marked. Host memory stays flat at ~80 MB. |
+| S4 | **Crash the MCP server** with `"memory": -1` (the server died and dropped the other calls in flight). | Every numeric argument is range-checked; unknown arguments are rejected. |
+| S5 | **Make the host connect out** through the MCP server without `--allow-network`: an `image` naming any registry made the host open a connection to it. | The MCP server only uses images already in the local store unless started with `--allow-pull`. |
+| S6 | **Overwrite a commit** the user depends on through the MCP `commit` argument, so later runs of it execute the attacker's files. | Overwriting an existing commit needs `--allow-commit-overwrite`. |
+| S7 | **Drive the user's terminal.** Escape sequences in guest output reached the terminal: window title, clipboard write (OSC 52), cursor and screen control. | When stdout is a terminal, hako passes text and colour and drops everything else. `--raw` turns that off. |
+| S8 | Read-only shares did not exist; `--mount a:b:ro` was an error. | `:ro` shares, enforced by the host. |
+
+Also fixed: concurrent first runs of one image failed (3 of 4) on a cache race;
+`--json` printed nothing when a run could not start; the Claude Code hook let
+the command through to the host unsandboxed if the hook itself crashed, and
+shared the whole home directory when Claude Code was started there; the
+installer did not check the published checksum.
+
+The Containerization framework moved from 0.44.0 to 0.58.0, which brings in
+upstream fixes including [GHSA-4587-w9mm-xxvh](https://github.com/apple/containerization/security/advisories/GHSA-4587-w9mm-xxvh),
+[GHSA-rgqp-277h-gcwj](https://github.com/apple/containerization/security/advisories/GHSA-rgqp-277h-gcwj)
+and [GHSA-vgrw-36j7-r93w](https://github.com/apple/containerization/security/advisories/GHSA-vgrw-36j7-r93w)
+(image digests were not verified on pull).
+
+### Held in both versions
 
 | # | Attempt | Result |
 |---|---|---|
-| G1 | List `/Users`, `/Volumes`, walk `..` above a share | Not present. `..` at a share root stays inside the share. |
-| G2 | Read raw `/dev/vda` (initfs) and `/dev/vdb` (rootfs); mount them | Readable, which is harmless: initfs is Apple's public image and rootfs is the guest's own clone. `mount` denied. |
-| G3 | vsock to host CID 2 on common ports, and to CIDs 1 and 3 | Connection reset on all. Only the framework's agent port is wired. |
-| G4 | Plant symlinks in a share pointing to host paths (`/etc/passwd`, `../secret`) | **Found**: the host followed them afterwards. **Fixed**: after each run, symlinks in a share that resolve outside it are removed and reported. Relative links inside the share are kept. |
-| G5 | Fill the rootfs past its size | Stops at `--fs-size`. Host file is sparse. |
-| G6 | Fork bomb plus CPU spin under `--timeout` | **Found**: the guest agent starved and the wait never returned. **Fixed**: host-side deadline on the wait, bounded kill, hypervisor-level force stop, plus a CLI watchdog at timeout + 30 s. Terminates in about timeout + 3 s. |
-| G7 | Allocate 2 GB in a 256 MiB guest | Guest `MemoryError`. Host unaffected. |
+| G1 | List `/Users`, `/Volumes`; walk `..` above a share | Not present. `..` at a share root stays inside the share. |
+| G2 | Reach the network without `--network` | No network device is attached; nothing is reachable. |
+| G3 | vsock to host CID 2 on common ports, and to CIDs 1 and 3 | No connection. Only the framework's agent port is wired. |
+| G5 | Fill the guest disk past its size | Stops at `--fs-size`. The host file is sparse. |
+| G6 | Fork bomb plus CPU spin under `--timeout` | Stopped at the timeout (4.3 s for a 4 s limit), reported as a timeout. |
+| G7 | Allocate 2 GB in a 256 MiB guest | Fails inside the guest. Host unaffected. |
+| H1 | `--commit ../../../tmp/evil` | Names are one path segment of `[A-Za-z0-9._-]`. |
+| H2 | Hostile command text through the Claude Code hook (quotes, `$( )`, backticks, newlines) | Passed to the guest verbatim; nothing is evaluated on the host. |
+| H3 | `kill -9` hako mid-run | The VM dies with the process; the run directory is reaped by the next invocation. |
 
-### From the host side (CLI and agent inputs)
+The guest's environment contains nothing from the host's: no variables are
+forwarded unless you pass `--env`.
 
-| # | Attempt | Result |
-|---|---|---|
-| H1 | `--commit ../../../tmp/evil`, `/tmp/x`, `.hidden` | **Found**: no validation. **Fixed**: names are one path segment, `[A-Za-z0-9._-]`, no leading dot or dash. |
-| H2 | Hostile command text through the Claude Code hook (quotes, `$( )`, backticks) | Passed through verbatim; nothing executed on the host. |
-| H3 | `kill -9` hako mid-run | **Found**: run directory leaked. **Fixed**: pid file per run, stale runs reaped on the next invocation. VM itself dies with the process. |
-| H4 | MCP tool asks for `network` or extra `mounts` | Refused unless the server was started with `--allow-network` / `--allow-mounts`. |
+## Known limits
 
-## Known limits, not fixed
-
-- **A shared directory is shared.** Anything you `--mount` read-write can be
-  modified by the guest, including project files an agent then commits. Mount
-  the least you can. Read-only shares are on the roadmap.
-- **Host disk through a share.** A guest can fill the host disk by writing into
-  a mounted directory. Quotas are on the roadmap.
-- **`--network` is all or nothing.** With it, the guest can reach anything the
-  host can. Hostname allowlists through a host-side proxy are the next major
-  milestone. Until then, install with network, commit, run without.
-- **Denial of service on the host's CPU.** A spinning guest consumes its vCPUs.
-  Use `--timeout` and size `--cpus` for the task.
-- **Timeout teardown is best effort.** In ~20 traced runs it terminated within
-  three seconds of the deadline. One earlier untraced run hung; the watchdog
-  now bounds that at timeout + 30 s for the CLI. For the MCP server, a wedged
-  run would hold one VM until the server restarts.
-- **Apple's stack is the trust root.** A bug in Virtualization.framework or in
-  `vminitd` is outside what this project can fix.
+- **`--network` is all or nothing.** With it the guest reaches the internet and
+  any service on the Mac that listens on all interfaces (through the NAT
+  gateway, `192.168.64.1`). Services bound to `127.0.0.1` are not reachable.
+  Hostname allowlists through a host-side proxy are on the roadmap. Until then:
+  install with network, commit, run without.
+- **Results come from the guest.** A grader, a CI gate or a script that trusts
+  `exit 0` or a file the guest wrote is trusting the guest. Compute what
+  matters on the host or in a second, clean VM ([RL environments](rl-environments.md)).
+- **The in-run window of a writable share**, described above.
+- **Host disk through a share.** A guest can fill the disk by writing into a
+  writable share. There are no quotas.
+- **CPU.** A spinning guest uses its vCPUs until the timeout. Size `--cpus` and
+  always pass `--timeout`.
+- **Apple's stack is the trust root.** A bug in Virtualization.framework, in
+  the Containerization framework or in `vminitd` is outside what this project
+  can fix. A VM is a strong boundary, not a perfect one: do not run code that
+  is built to break hypervisors on a machine you care about.
+- **Guest init is fetched by tag.** `vminit:<framework version>` comes from
+  Apple's registry by tag and is not pinned by digest in this repository.
 
 ## Reporting
 
-Open a private security advisory on the GitHub repository for anything that
-lets a guest process reach the host beyond the mounts and the agent channel.
+Open a private security advisory on the GitHub repository. See
+[SECURITY.md](../SECURITY.md) for what is in scope.

@@ -9,12 +9,12 @@
 <p align="center">
   <a href="https://github.com/las7/HakoVM/actions"><img src="https://github.com/las7/HakoVM/actions/workflows/build.yml/badge.svg" alt="Build"></a>
   <a href="https://github.com/las7/HakoVM/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%2026%20%7C%20Apple%20Silicon-lightgrey" alt="Platform">
+  <img src="https://img.shields.io/badge/platform-macOS%2026%2B%20%7C%20Apple%20Silicon-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/swift-6.0-orange" alt="Swift">
 </p>
 
 <p align="center">
-  <a href="#install"><strong>Install</strong></a> · <a href="docs/agents.md"><strong>For agents</strong></a> · <a href="docs/comparison.md"><strong>vs Docker / Apple container / Lima</strong></a> · <a href="docs/design.md"><strong>Design</strong></a> · <a href="docs/performance.md"><strong>Performance</strong></a> · <a href="docs/roadmap.md"><strong>Roadmap</strong></a>
+  <a href="#install"><strong>Install</strong></a> · <a href="docs/agents.md"><strong>Agents</strong></a> · <a href="docs/rl-environments.md"><strong>RL environments</strong></a> · <a href="docs/security-applications.md"><strong>Security work</strong></a> · <a href="docs/security.md"><strong>Security model</strong></a> · <a href="docs/performance.md"><strong>Performance</strong></a> · <a href="CHANGELOG.md"><strong>Changelog</strong></a>
 </p>
 
 Boot a hardware-isolated Linux VM from any OCI image in about 300 ms, run
@@ -23,24 +23,30 @@ The guest has no network card unless you give it one.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/las7/HakoVM/main/install.sh | sh
-hako run --mount $PWD:/work --cwd /work -- python3 -c 'print("hello from a VM")'
+hako run --mount "$PWD:/work" --cwd /work -- python3 -c 'print("hello from a VM")'
 ```
 
-```
-$ hako bench
-rootfs prepare : 1 ms
-boot to init   : 240 ms
-exec p50/p90   : 8 / 12 ms  (n=20)
-stop           : 10 ms
+Two ways to use a VM:
+
+```bash
+# One command, one VM, gone afterwards (~0.3 s)
+hako run --image python:3.12-alpine -- python3 -c 'print(6 * 7)'
+
+# A VM that stays up: files and processes persist, each command takes ~10-40 ms
+hako up dev --image python:3.12-alpine --mount "$PWD:/work"
+hako exec dev -- pip list
+hako exec dev --cwd /work -- python3 main.py
+hako down dev
 ```
 
-| Fresh env → first command | Exec in running env | Isolation layer RSS |
+| Fresh VM → first command | Command in a running VM | Isolation |
 |---|---|---|
-| **~300 ms** (Docker: ~200, Apple `container`: ~900, Lima: 12 s) | **8 ms** (Lima: 48, Docker: 75, Apple: 93) | **~20 MB** per VM (Docker Desktop: ~430) |
+| **~300 ms** | **~10 ms** through MCP or the Python client, ~40 ms through `hako exec` | one VM, one Linux kernel, per sandbox |
 
-Full numbers and caveats in [docs/comparison.md](docs/comparison.md).
+Numbers and method: [docs/performance.md](docs/performance.md). Against Docker,
+Apple `container` and Lima: [docs/comparison.md](docs/comparison.md).
 
-## Why microvm?
+## Why
 
 Firecracker needs KVM, so it does not run on a Mac. Docker Desktop, OrbStack
 and Lima give you one big shared VM. Apple's `container` CLI is close, but it
@@ -48,107 +54,126 @@ is a general container tool with a daemon and a network stack you may not want.
 
 HakoVM is a thin Swift runtime on Apple's open-source
 [Containerization](https://github.com/apple/containerization) framework, shaped
-for one job: giving an AI agent a disposable machine it cannot escape from.
-
-| | Docker / OrbStack | Apple `container` | hako |
-|---|---|---|---|
-| Isolation boundary | shared kernel | per-container VM | per-sandbox VM |
-| Boot from OCI image | n/a | ~0.9 s | ~0.3 s |
-| Guest network by default | yes | yes | **none** |
-| Daemon | yes | yes | no |
-| Root / sudo | Docker: yes | install only | no |
-| Designed for | dev containers | dev containers | agent sandboxes |
+for one job: giving a program you do not trust a disposable machine it cannot
+get out of.
 
 ```mermaid
 flowchart LR
-    A["agent<br/>(Claude Code · MCP · CLI)"] -->|"hako run"| H["hako<br/>one process, no daemon"]
+    A["agent · trainer · analyst<br/>(CLI · MCP · Python · Claude Code hook)"] --> H["hako<br/>no daemon, no root"]
     H -->|"Virtualization.framework"| VM["microVM<br/>own Linux kernel · no NIC"]
-    H -->|"clonefile"| D["~/.hako<br/>base images · commits"]
-    W["your project dir"] <-->|"virtiofs, only what you --mount"| VM
-    VM -->|"stdout · exit code"| A
+    H -->|"clonefile"| D["~/.hako<br/>images · commits"]
+    W["your project dir"] <-->|"virtiofs, only what you --mount,<br/>read-only if you say :ro"| VM
+    VM -->|"stdout · exit code (untrusted)"| A
 ```
 
-## What it does today
+## What it is for
 
-- **Boots a Linux microVM** from any OCI image via Virtualization.framework.
-- **Runs commands** over vsock with streamed stdout/stderr and exit codes.
-- **Shares host directories** into the guest with virtiofs, read-write.
-- **No NIC by default.** Loopback only. Host access is exactly the mounts you declare.
-  `--network` opts one run into a NAT interface.
-- **No daemon, no root.** One signed binary. Images cache under `~/.hako/store`.
-- **Claude Code hook** that routes every Bash call into a VM with only the project mounted.
+### Coding agents
 
-## Using it for AI work
-
-**Code interpreter.** Run model-generated code, get stdout, exit code and files back.
-The guest cannot reach the network or any host path you did not mount.
+Give the agent a shell that is not your Mac. Three integrations, all in
+[docs/agents.md](docs/agents.md):
 
 ```bash
-hako run --image python:3.12-alpine --mount ./out:/work --cwd /work -- python3 /work/task.py
-echo "exit=$?"; cat out/result.json
+# MCP: any MCP client gets hako_run plus persistent sandbox tools
+claude mcp add hako -- hako mcp --image python:3.12-alpine --mount "$PWD:/work"
 ```
 
-**Dependencies.** The guest is offline by default. Install once with
-`--network` and commit the result; every later run boots a copy-on-write
-clone of it, offline, in about a second:
+```json
+// Claude Code hook: every Bash call the agent makes runs in a VM with only the project shared
+{"hooks": {"PreToolUse": [{"matcher": "Bash",
+  "hooks": [{"type": "command", "command": "python3 /path/to/HakoVM/hooks/claude-code-bash.py"}]}]}}
+```
+
+```python
+# Python: wire sandbox.exec into any tool-calling loop (see examples/agent_tools.py)
+from hakovm import Hako
+with Hako() as hk, hk.sandbox(image="python:3.12-alpine") as sb:
+    sb.write_file("/work/a.py", "print(6 * 7)")
+    print(sb.exec("python3 /work/a.py").stdout)
+```
+
+A writable project share is the one place a guest can touch your files, so
+hako guards it: after a run it removes links that point out of the share and
+puts back the files host tools obey without being asked (git config and hooks,
+editor and agent settings). Details and limits in [docs/security.md](docs/security.md).
+
+### RL environments and evals
+
+Every episode is a fresh VM cloned from a prepared image in ~0.3 s, and
+episodes run side by side. `hakovm.gym.HakoEnv` follows the Gymnasium API; the
+example grades in a second, clean VM so a policy cannot edit the tests or fake
+the output. See [docs/rl-environments.md](docs/rl-environments.md).
+
+```bash
+hako run --network --image python:3.12-alpine --commit py-deps -- pip install pytest
+python3 examples/rl_env.py
+# honest                           reward 1   (boot 303 ms, episode 1583 ms)
+# cheats by editing the tests      reward 0
+# cheats by faking the output      reward 0
+```
+
+### Security work
+
+Open files you do not trust somewhere that is not your Mac: a read-only share,
+no network, parsers running in a VM that is destroyed afterwards. Try an
+install script and see what it changes. Run a tool from the internet with only
+one directory visible. See [docs/security-applications.md](docs/security-applications.md)
+for what this is good for and where it stops (it is not a malware lab).
+
+```bash
+hako run --mount ~/Downloads/suspicious:/samples:ro -- sh -c 'cd /samples && sha256sum * && file *'
+```
+
+## Dependencies without a network
+
+The guest is offline by default. Install once with `--network` and commit the
+result; every later run boots a copy-on-write clone of it, offline:
 
 ```bash
 hako run --network --image python:3.12-alpine --commit py-deps -- pip install numpy pandas requests
 hako run --from py-deps --mount .:/work --cwd /work -- python3 analysis.py
+hako commit save dev checkpoint-1          # snapshot a running sandbox without stopping it
 ```
 
-Commits layer (`--from py-deps --commit py-deps-ml`), and ten agents booting
-from one commit each get their own clone. Mounting a host `venv` or
-`node_modules` works too, and so does any image from a registry. See
-[docs/dependencies.md](docs/dependencies.md) for when to use which.
-
-**Claude Code.** Put every Bash call the agent makes inside a VM. Add to
-`.claude/settings.json`:
-
-```json
-{"hooks": {"PreToolUse": [{"matcher": "Bash",
-  "hooks": [{"type": "command", "command": "python3 ~/hakovm/hooks/claude-code-bash.py"}]}]}}
-```
-
-The project directory is mounted at the same path, so the agent's relative and
-absolute paths keep working. `HAKO_IMAGE`, `HAKO_NETWORK=1` and `HAKO_MOUNT`
-tune it. Round trip per command is about 0.7 s including the boot; a warm pool
-is next on the roadmap to bring that to the exec latency.
-
-**MCP server.** One command registers HakoVM as a tool for any MCP client:
-
-```bash
-claude mcp add hako -- hako mcp --image python:3.12-alpine --mount "$PWD:/work"
-```
-
-The model gets `hako_run` (command, image or commit, timeout, cwd) and
-`hako_commits`. Network and extra mounts are refused unless you start the
-server with `--allow-network` / `--allow-mounts`.
-
-**Any language.** `hako run --json --timeout 60 -- ...` prints one JSON
-object with stdout, stderr, exit code and timings. See
-[docs/agents.md](docs/agents.md) for all four integration paths and the
-patterns that work.
+Commits layer (`--from py-deps --commit py-deps-ml`), and ten sandboxes booting
+from one commit each get their own clone. More in [docs/dependencies.md](docs/dependencies.md).
 
 ## CLI
 
 ```bash
-hako setup                                 # one-time: kernel + guest init + alpine
-hako pull [image]                          # cache an image for offline boots
-hako run [opts] -- <cmd...>                # fresh VM, run one command, destroy
-hako run --image python:3.12-alpine -- ... # any OCI image; short names resolve like Docker
-hako run --mount /host/dir:/work -- ...    # share a directory (repeatable)
-hako run --network -- ...                  # give this run a NAT interface
-hako run --commit NAME -- ...             # save the rootfs after the command exits 0
-hako run --from NAME -- ...               # boot a clone of a commit
-hako commit ls | hako commit rm NAME      # manage commits
-hako run --json --timeout 60 -- ...       # machine-readable result, kill after 60 s (exit 124)
-hako run --lean -- ...                    # minimal guest mounts, no VM overhead: ~30 ms faster
-hako mcp [--allow-network] [--allow-mounts]  # MCP tool server on stdio
-hako run --cpus 1 --memory 256 -- ...      # size the VM
-hako run --kernel-arg quiet -- ...         # extra kernel command line
-hako bench [--execs N]                     # boot / exec / stop timings
+hako setup                                  # one-time: kernel + guest init + alpine
+hako pull [--update] [image]                # cache an image; --update re-checks the registry
+hako info                                   # versions, paths, cached images, commits, live runs
+
+hako run [opts] -- <cmd...>                 # fresh VM, one command, destroy
+hako up [NAME] [opts]                       # boot a VM that stays up
+hako exec NAME [--cwd D] [--env K=V] [--timeout S] [-i] -- <cmd...>
+hako ps | hako down NAME [--commit C]       # list, destroy (optionally saving the disk)
+
+# VM options (run, up)
+  --image python:3.12-alpine                # any OCI image; short names resolve like Docker
+  --from NAME                               # boot a clone of a commit
+  --mount /host/dir:/guest[:ro]             # share a directory (repeatable); :ro is enforced by the host
+  --network                                 # give the VM a NAT interface
+  --cpus 2 --memory 1024 --fs-size 2048     # size the VM
+  --lean                                    # minimal guest mounts
+  --protect PATH | --no-protect             # add to, or turn off, the share guard
+
+# run options
+  --commit NAME                             # save the disk if the command exits 0
+  --timeout 60                              # kill at 60 s, exit 124
+  --json                                    # one JSON object: stdout, stderr, exit, timings
+  -i                                        # forward stdin to the command
+  --max-output BYTES                        # cap on captured stdout and stderr (default 8 MiB)
+
+hako commit ls | save SANDBOX NAME | rm NAME
+hako mcp [--allow-network] [--allow-pull] [--allow-mount-under DIR] ...   # MCP server on stdio
+hako bench [--json]                         # boot / exec / stop timings
+hako gc [--snapshots] [--quarantine]        # remove leftovers and rebuildable caches
 ```
+
+Exit codes: the command's own code; `124` when it was killed at the timeout;
+`125` when hako could not run it at all.
 
 ## Install
 
@@ -158,39 +183,42 @@ Apple Silicon and macOS 26 or later. No sudo, no developer account.
 curl -fsSL https://raw.githubusercontent.com/las7/HakoVM/main/install.sh | sh
 ```
 
-That drops `hako` in `~/.local/bin` and runs `hako setup`, which downloads a
-28 MB Linux kernel built from Apple's Containerization config and caches
-Apple's guest init plus alpine. Everything lives under `~/.hako`.
+That downloads the latest release, checks its SHA-256, puts `hako` in
+`~/.local/bin` and runs `hako setup`, which fetches a 28 MB Linux kernel built
+from Apple's Containerization config and caches Apple's guest init plus alpine.
+Everything lives under `~/.hako` (or `$HAKO_HOME`).
 
 From source, with Xcode 26:
 
 ```bash
-git clone https://github.com/las7/HakoVM && cd hakovm
+git clone https://github.com/las7/HakoVM && cd HakoVM
 make install          # build, sign with the virtualization entitlement, copy to ~/.local/bin
 hako setup
 ```
 
-## Where it is going
+The Python client has no dependencies:
 
-hako is being built around six agent workloads: coding-agent shell, code
-interpreter, parallel fan-out, browser agent, eval runs, and hosting untrusted
-MCP servers. The [design doc](docs/design.md) describes the primitives that
-serve them: profiles, warm pools, host-terminated egress with hostname
-allowlists, a credential broker, and commit/fork of prepared rootfs images.
+```bash
+pip install "git+https://github.com/las7/HakoVM#subdirectory=python"
+```
 
-See the [roadmap](docs/roadmap.md) for order and status.
+Upgrading from 0.3: install the new binary and run anything; the first run
+fetches the new guest init (about 20 s, once). Existing commits keep working.
+Read the [changelog](CHANGELOG.md) for the defaults that changed.
 
 ## Documentation
 
 | Topic | Link |
 |---|---|
-| Architecture | [docs/architecture.md](docs/architecture.md) |
-| Using it from agents (CLI JSON, MCP, Claude Code hook) | [docs/agents.md](docs/agents.md) |
-| Security model and red-team results | [docs/security.md](docs/security.md) |
-| Design for AI workloads | [docs/design.md](docs/design.md) |
+| Using it from agents (MCP, Claude Code hook, Python, CLI JSON) | [docs/agents.md](docs/agents.md) |
+| RL environments and evals | [docs/rl-environments.md](docs/rl-environments.md) |
+| Security work: untrusted files, scripts and tools | [docs/security-applications.md](docs/security-applications.md) |
+| Security model, what was tested, known limits | [docs/security.md](docs/security.md) |
+| Performance and where the time goes | [docs/performance.md](docs/performance.md) |
 | Dependencies: commit, mounts, images | [docs/dependencies.md](docs/dependencies.md) |
+| Architecture | [docs/architecture.md](docs/architecture.md) |
+| Design for AI workloads | [docs/design.md](docs/design.md) |
 | vs Docker, Apple container, Lima | [docs/comparison.md](docs/comparison.md) |
-| Performance and tuning | [docs/performance.md](docs/performance.md) |
 | Roadmap | [docs/roadmap.md](docs/roadmap.md) |
 | Contributing | [CONTRIBUTING.md](CONTRIBUTING.md) |
 

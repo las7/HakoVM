@@ -1,93 +1,133 @@
 # Performance
 
-Measured on an M4 MacBook, macOS 26.4, alpine 3.20, warm image cache,
-Kata 3.17.0 kernel. Five runs each, boot-to-init in milliseconds.
+Measured on an M4 MacBook, macOS 27.3, hako 0.4.0 (Containerization 0.58.0),
+alpine 3.20, warm image cache. Wall-clock times include starting the `hako`
+process.
 
-| vCPUs | Memory | Boot (5 runs) |
+## Summary
+
+| Operation | Time |
+|---|---|
+| `hako run -- /bin/true`, fresh VM, end to end | p50 299 ms (277 ms at 1 vCPU / 256 MiB with `--lean`) |
+| Boot to guest agent ready | p50 256 ms (2 vCPU / 1 GiB) |
+| Command in a running sandbox, through MCP or the Python client | p50 8–13 ms, p90 13–17 ms |
+| Command in a running sandbox, through `hako exec` (a new process each time) | p50 40 ms |
+| `hako up` | ~0.5 s |
+| Snapshot of a running sandbox (`hako commit save`) | ~70 ms |
+| Stop | ~10 ms |
+| `hako --help` | 12 ms |
+
+The practical consequence: **a fresh VM per command costs ~300 ms, a command in
+a VM that is already up costs ~10 ms.** For multi-step work (an agent session,
+an RL episode) boot once and exec many times.
+
+## What changed in 0.4.0
+
+| | 0.3.0 | 0.4.0 |
 |---|---|---|
-| 1 | 128 MiB | 276 277 304 270 274 |
-| 1 | 256 MiB | 270 289 288 278 273 |
-| 2 | 1 GiB | 314 311 287 330 280 |
-| 4 | 4 GiB | 326 361 310 375 325 |
+| `hako run`, no share | p50 313 ms | p50 299 ms (unchanged within noise) |
+| `hako run` with a writable share of 100,000 files | 643 ms | 365 ms |
+| Host memory when the guest prints 400 MB (`--json`) | 1,494 MB | 84 MB |
+| Eight first-ever runs of one image started together | 3 of 4 failed in the 0.3.0 test | 8 of 8 succeed |
+| Many commands against one VM | not possible; ~300 ms each | ~10 ms each |
 
-Exec latency for `/bin/true` through vsock: p50 11 ms, p90 12 ms. Stop: 8 ms.
+The share figure is the post-run scan for links that leave the share. It used
+to stat every entry through Foundation; it now walks directories with
+`readdir` and only looks at links.
 
-Kernel command line flags `quiet`, `loglevel=0`, `mitigations=off`, `nokaslr`
-and `init_on_alloc=0` made no measurable difference.
+## Boot
+
+Boot to guest agent ready, 12 runs each:
+
+| vCPUs | Memory | Other | p50 | min–max |
+|---|---|---|---|---|
+| 1 | 256 MiB | `--lean`, `quiet` | 234 ms | 203–238 |
+| 1 | 256 MiB | | 244 ms | 218–280 |
+| 1 | 1 GiB | | 238 ms | 232–265 |
+| 2 | 1 GiB | default | 256 ms | 236–303 |
+| 2 | 1 GiB | `quiet loglevel=0` | 262 ms | 230–278 |
+| 4 | 4 GiB | | 284 ms | 257–303 |
+
+VM size moves boot by about 50 ms from smallest to largest. Kernel command line
+flags make no measurable difference.
+
+### Where the time goes
+
+From the guest's own log (`dmesg`) and a host trace (`HAKO_TRACE=1`):
+
+| Phase | Approx. |
+|---|---|
+| Host: configure and start the VM | 70–90 ms |
+| Kernel: boot to `init` (about 10 ms per virtio device probed) | 90 ms |
+| Guest agent: connect to the host, mount the root disk, ready | 75 ms |
+| Host: start the container's init process | 60 ms |
+
+Everything in this table belongs to Virtualization.framework, the kernel or
+Apple's guest agent. hako's own share of a run is the image lookup and the
+`clonefile` of the root disk: 3 ms.
 
 ```mermaid
 gantt
     dateFormat X
     axisFormat %L ms
-    title One `hako run` on python:3.12-alpine from a commit (~450 ms total)
+    title One `hako run` (~300 ms)
     section host
-    clone rootfs        :0, 1
-    VZ configure+start  :1, 100
+    lookup + clone disk  :0, 3
+    configure + start VM :3, 85
     section guest
-    kernel boot         :100, 200
-    vminitd + mounts    :200, 245
+    kernel boot          :85, 175
+    agent + mounts       :175, 250
     section command
-    exec /bin/true      :245, 253
+    start init, exec     :250, 285
     section teardown
-    stop VM             :253, 263
+    stop VM, clean share :285, 300
 ```
 
-## Where the time goes
+## Running many at once
 
-From the guest's own clock at first exec (`/proc/uptime` ≈ 0.29 s):
+Each VM is its own process tree and its own clone of the disk, so runs do not
+share state and scale with cores and memory:
 
-| Phase | Approx. |
-|---|---|
-| Host: VZ configuration and VM start | 100 ms |
-| Kernel: boot to virtio devices ready | 110 ms |
-| Guest: `vminitd` up, rootfs mounted, gRPC ready, init process spawned | 180 ms |
+- 8 one-shot runs through one MCP server, 4 at a time: 0.83 s in total.
+- 8 RL episodes (each boots a task VM and a judge VM, see
+  [rl-environments.md](rl-environments.md)), 4 at a time: 4.0 s.
 
-VM sizing barely moves this. The floor is kernel and init work.
+A parked sandbox costs about 35 MB in the hako process and about 300 MB
+resident in the VM's own Virtualization.framework process (280 MB for a
+256 MiB guest, 306 MB for a 1 GiB guest: the guest kernel touches most of a
+small VM's memory at boot). Budget 0.3 GB of host memory per sandbox you keep
+up.
 
-## Applied so far
+## Levers still open
 
-| Change | Boot before → after | Notes |
-|---|---|---|
-| `--lean`: no overhead vCPU/RAM, 4 mounts instead of 7, no masked paths | ~280 → ~250 ms | opt-in flag; sandbox-shaped guests don't need cgroup2/sysfs/mqueue |
-| Apple Containerization kernel config instead of Kata's | ~250 → ~225 ms | guest reaches init 40 ms sooner; 28 MB vs 290 MB download |
-| Base ext4 per image + APFS clone per run | rootfs prepare 145 → 0 ms (python image) | also what makes `--commit`/`--from` free |
-
-Together, python:3.12-alpine from a commit: 1 ms prepare, ~240 ms boot,
-8 ms exec, 453 ms for the whole bench including stop.
-
-## Levers still open, in order of expected payoff
-
-1. **Warm pool.** Hides boot entirely. Acquire becomes a queue pop, well under
-   1 ms. Costs memory per parked VM: ~30 MB guest RSS for alpine at idle, plus
-   host-side overhead. This is the first thing on the roadmap.
-
-2. **Skip the placeholder init.** Every sandbox spawns `sleep infinity` as
-   PID 1 before the first exec. Treating the first exec as the init process
-   saves one process spawn round trip, ~10 ms.
-
-3. **Kernel command line and config.** The Apple config still enables things
-   an agent sandbox never uses (sound, input, most filesystems). A further
-   trimmed config plus `quiet` could take kernel time under 50 ms. Diminishing.
-
-4. **Persistent shell per sandbox.** Exec at ~10 ms is a gRPC round trip plus a
-   process spawn in the guest. For agents that issue many tiny commands, a
-   long-lived `sh` with a sentinel protocol gets under 2 ms. Trades exit-code
-   cleanliness for speed; keep both paths.
-
-5. **Smaller guest images.** A busybox-only rootfs boots the same but unpacks
-   faster and uses less page cache. Matters for fan-out density, not latency.
+1. **Warm pool.** A sandbox booted ahead of time turns the 300 ms of
+   `hako run` into the 10 ms of an exec. `hako up` already gives you this by
+   hand; a pool would do it for one-shot runs. The share list is fixed when a
+   VM is created, so a pool has to be keyed on it.
+2. **Fewer virtio devices and a trimmed kernel.** Each probed device costs
+   about 10 ms and the kernel config still carries drivers a sandbox never
+   uses. Worth perhaps 30–50 ms.
+3. **Skip the placeholder init.** Every sandbox starts `sleep infinity` as
+   PID 1 before the first exec. Using the first command as init would save one
+   round trip, ~10 ms, for one-shot runs.
+4. **A long-lived socket for `hako exec`.** The 40 ms is mostly process start
+   and connection setup on the host; MCP and the Python client already avoid
+   it.
 
 ## Not available
 
-Virtualization.framework can save and restore VM state on recent macOS, but
-the Containerization framework does not expose it and its device support for
-Linux guests is restricted. If that changes, Firecracker-style restore from
-snapshot would replace the warm pool. Until then, disk-level fork plus a pool
-is the design.
+Virtualization.framework can save and restore VM state, but the
+Containerization framework does not expose it for these guests. If that
+changes, restoring from a memory snapshot would replace both boot and the warm
+pool. Until then, disk-level clones plus persistent sandboxes are the design.
 
 ## Reproduce
 
 ```bash
 make build
-.build/release/hako bench --cpus 1 --memory 256 --execs 50
+.build/release/hako bench --execs 50            # boot, exec p50/p90, stop
+HAKO_TRACE=1 .build/release/hako run -- true    # phase timings on stderr
+hako run -- dmesg                               # the guest's view of its boot
 ```
+
+Record `hako bench` before and after in any change to the boot or exec path.
