@@ -1,18 +1,40 @@
-import ArgumentParser
 import Containerization
+import ContainerizationError
 import ContainerizationOCI
-import CryptoKit
 import Darwin
 import Foundation
+import HakoCore
 import Logging
 
-/// Where hako keeps everything on the host.
+/// Where hako keeps everything on the host, and how it reaches Apple's framework.
 enum Env {
-    static let root = URL(fileURLWithPath: NSHomeDirectory()).appending(path: ".hako")
+    static let version = "0.4.0"
+
+    /// Data directory. `HAKO_HOME` moves it, for tests and for a second store.
+    static let root: URL = {
+        if let h = ProcessInfo.processInfo.environment["HAKO_HOME"], !h.isEmpty {
+            return URL(fileURLWithPath: h).standardizedFileURL
+        }
+        return URL(fileURLWithPath: NSHomeDirectory()).appending(path: ".hako")
+    }()
     static let store = root.appending(path: "store")
+    static let containersDir = store.appending(path: "containers")
     static let kernelPath = root.appending(path: "kernel/vmlinux-arm64")
+    static let snapshotsDir = root.appending(path: "snapshots")
+    static let legacyRootfsDir = root.appending(path: "rootfs")
+    static let commitsDir = root.appending(path: "commits")
+    static let runDir = root.appending(path: "run")
+    /// Copies of what the share guard replaced, one directory per run.
+    static let quarantineDir = root.appending(path: "quarantine")
+
     /// Prebuilt guest init published by Apple for this framework version.
-    static let initImage = "ghcr.io/apple/containerization/vminit:0.44.0"
+    static let initImage = "ghcr.io/apple/containerization/vminit:0.58.0"
+    /// The image every entry point uses when none is named. `hako setup` caches it.
+    static let defaultImage = "docker.io/library/alpine:3.20"
+
+    /// Guest kernel built from Apple's Containerization kernel config. Virtio-only, fast boot.
+    static let kernelURL = "https://github.com/las7/HakoVM/releases/download/kernel-6.12/vmlinux-arm64"
+    static let kernelSHA256 = "7271c65721f31bb8f1c6effb39c464d05bfa0051266cadfef00208449d5d21bb"
 
     static func makeLogger(verbose: Bool) -> Logger {
         var log = Logger(label: "hako")
@@ -20,54 +42,47 @@ enum Env {
         return log
     }
 
-    /// Builds a ContainerManager. Networking is deliberately off in v0:
-    /// no vmnet, no extra entitlement, guest has no NIC.
+    static func imageStore() throws -> ImageStore { try ImageStore(path: store) }
+
+    /// Builds a ContainerManager. The guest has no network device unless `network` is set.
     static func manager(logger: Logger, extraKernelArgs: [String] = [], network: Bool = false, kernelOverride: String? = nil) async throws -> ContainerManager {
         let kpath = kernelOverride.map { URL(fileURLWithPath: $0) } ?? kernelPath
         guard FileManager.default.fileExists(atPath: kpath.path) else {
-            throw ValidationError("no kernel at \(kpath.path). Run `hako setup` first.")
+            throw HakoError("no kernel at \(kpath.path). Run `hako setup` first.")
         }
         var kernel = Kernel(path: kpath, platform: .linuxArm)
         kernel.commandLine.kernelArgs.append(contentsOf: extraKernelArgs)
-        let imageStore = try ImageStore(path: store)
-        // Networking is opt-in. When on, the guest gets a NAT interface via vmnet.
         let net: Network? = network ? try VmnetNetwork() : nil
         return try await ContainerManager(
             kernel: kernel,
             initfsReference: initImage,
-            imageStore: imageStore,
+            imageStore: try imageStore(),
             network: net,
             logger: logger
         )
     }
 
-    /// Linux 6.12 built from Apple's Containerization kernel config. Virtio-only, fast boot.
-    static let kernelURL = "https://github.com/las7/HakoVM/releases/download/kernel-6.12/vmlinux-arm64"
-    static let kernelSHA256 = "7271c65721f31bb8f1c6effb39c464d05bfa0051266cadfef00208449d5d21bb"
+    /// Looks an image up in the local store, pulling it only when `pull` allows.
+    static func image(_ ref: String, pull: Bool, store: ImageStore) async throws -> Containerization.Image {
+        do {
+            return try await store.get(reference: ref, pull: pull)
+        } catch let e as ContainerizationError where e.code == .notFound && !pull {
+            throw HakoError("image \(ref) is not in the local store. Fetch it first with `hako pull \(ref)`.")
+        }
+    }
 
-    static let rootfsDir = root.appending(path: "rootfs")
-    static let commitsDir = root.appending(path: "commits")
-
-    /// A flattened ext4 of the image, built once per (digest, size) and reused
-    /// for every run via APFS clone.
-    static func baseRootfs(for image: Containerization.Image, sizeInBytes: UInt64) async throws -> URL {
-        let fm = FileManager.default
-        try fm.createDirectory(at: rootfsDir, withIntermediateDirectories: true)
-        let key = image.digest.replacingOccurrences(of: "sha256:", with: "").prefix(16)
-        let dest = rootfsDir.appending(path: "\(key)-\(sizeInBytes / 1_048_576).ext4")
-        if fm.fileExists(atPath: dest.path) { return dest }
-        let tmp = rootfsDir.appending(path: ".tmp-\(UUID().uuidString).ext4")
-        _ = try await EXT4Unpacker(capacityInBytes: sizeInBytes).unpack(image, for: .current, at: tmp)
-        try fm.moveItem(at: tmp, to: dest)
-        return dest
+    /// The flattened ext4 of an image at one capacity, built once and shared.
+    /// Apple's SnapshotManager takes a lock per image, so parallel first runs
+    /// wait for one unpack and do not collide.
+    static func snapshots(sizeInBytes: UInt64) throws -> SnapshotManager {
+        try SnapshotManager(path: snapshotsDir.appending(path: "\(sizeInBytes / 1_048_576)"), capacityInBytes: sizeInBytes)
     }
 
     /// Remove per-run directories whose owning process is gone (crash, SIGKILL).
     static func reapStaleRuns() {
         let fm = FileManager.default
-        let dir = store.appending(path: "containers")
-        for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] {
-            let d = dir.appending(path: name)
+        for name in (try? fm.contentsOfDirectory(atPath: containersDir.path)) ?? [] {
+            let d = containersDir.appending(path: name)
             let pidFile = d.appending(path: "pid")
             guard let txt = try? String(contentsOf: pidFile, encoding: .utf8), let pid = pid_t(txt.trimmingCharacters(in: .whitespacesAndNewlines)) else {
                 // No pid file: older layout or mid-creation. Reap if older than 10 minutes.
@@ -80,24 +95,6 @@ enum Env {
         }
     }
 
-    /// Symlinks inside a shared directory that resolve outside it are removed.
-    /// The host would otherwise follow them when it reads the agent's output.
-    /// Returns the paths removed.
-    static func quarantineEscapingSymlinks(shareRoot: String) -> [String] {
-        let fm = FileManager.default
-        let root = URL(fileURLWithPath: shareRoot).resolvingSymlinksInPath().path
-        guard let e = fm.enumerator(at: URL(fileURLWithPath: root), includingPropertiesForKeys: [.isSymbolicLinkKey], options: [.producesRelativePathURLs]) else { return [] }
-        var removed: [String] = []
-        for case let url as URL in e {
-            guard (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true else { continue }
-            let target = URL(fileURLWithPath: url.path).resolvingSymlinksInPath().path
-            if !(target == root || target.hasPrefix(root + "/")) {
-                try? fm.removeItem(at: url); removed.append(url.path)
-            }
-        }
-        return removed
-    }
-
     /// Copy-on-write clone. O(1) on APFS; falls back to a real copy elsewhere.
     static func clone(_ src: URL, to dst: URL) throws {
         try? FileManager.default.removeItem(at: dst)
@@ -105,45 +102,58 @@ enum Env {
         try FileManager.default.copyItem(at: src, to: dst)
     }
 
+    // MARK: Commits
+
     struct CommitMeta: Codable { var image: String; var sizeInBytes: UInt64; var created: Date }
 
-    /// Commit names are a single path segment: letters, digits, dot, dash, underscore.
-    static func validateCommitName(_ name: String) throws {
-        let ok = !name.isEmpty && name.count <= 64 && !name.hasPrefix(".") && !name.hasPrefix("-")
-            && name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "_") }
-        guard ok else { throw ValidationError("invalid commit name '\(name)': use [A-Za-z0-9._-], max 64 chars") }
-    }
     static func commitPath(_ name: String) throws -> URL {
-        try validateCommitName(name)
+        try CommitName.validate(name)
         return commitsDir.appending(path: "\(name).ext4")
     }
+
+    static func commitExists(_ name: String) -> Bool {
+        guard let p = try? commitPath(name) else { return false }
+        return FileManager.default.fileExists(atPath: p.path)
+    }
+
     static func commitMeta(_ name: String) throws -> CommitMeta {
-        try validateCommitName(name)
+        try CommitName.validate(name)
         let url = commitsDir.appending(path: "\(name).json")
-        guard let d = try? Data(contentsOf: url) else { throw ValidationError("no commit named \(name)") }
+        guard let d = try? Data(contentsOf: url) else { throw HakoError("no commit named \(name)") }
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
         return try dec.decode(CommitMeta.self, from: d)
     }
-}
 
-/// Collects process output in memory.
-final class BufferWriter: Writer, @unchecked Sendable {
-    private let lock = NSLock()
-    private var buf = Data()
-    var data: Data { lock.withLock { buf } }
-    func write(_ data: Data) throws {
-        guard !data.isEmpty else { return }
-        lock.withLock { buf.append(data) }
+    static func commitNames() -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: commitsDir.path)) ?? [])
+            .filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") }.map { String($0.dropLast(5)) }.sorted()
     }
-    func close() throws {}
-}
 
-/// Streams process output straight to a host file handle.
-final class HandleWriter: Writer, @unchecked Sendable {
-    private let handle: FileHandle
-    init(_ handle: FileHandle) { self.handle = handle }
-    func write(_ data: Data) throws { handle.write(data) }
-    func close() throws {}
+    /// Saves a rootfs file as a named commit. The image appears under its name in
+    /// one rename, so a run booting `--from NAME` at the same moment sees either
+    /// the old commit or the new one, never half of one.
+    static func saveCommit(_ name: String, rootfs: URL, image: String, sizeInBytes: UInt64, overwrite: Bool) throws {
+        let dest = try commitPath(name)
+        let fm = FileManager.default
+        try fm.createDirectory(at: commitsDir, withIntermediateDirectories: true)
+        if !overwrite && fm.fileExists(atPath: dest.path) {
+            throw HakoError("a commit named \(name) already exists; pick another name")
+        }
+        let tmp = commitsDir.appending(path: ".\(name).\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: tmp) }
+        try clone(rootfs, to: tmp)
+        guard rename(tmp.path, dest.path) == 0 else { throw HakoError("could not save commit \(name): \(String(cString: strerror(errno)))") }
+        let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
+        try enc.encode(CommitMeta(image: image, sizeInBytes: sizeInBytes, created: Date()))
+            .write(to: commitsDir.appending(path: "\(name).json"), options: .atomic)
+    }
+
+    static func removeCommit(_ name: String) throws {
+        let path = try commitPath(name)
+        guard FileManager.default.fileExists(atPath: path.path) else { throw HakoError("no commit named \(name)") }
+        try FileManager.default.removeItem(at: path)
+        try? FileManager.default.removeItem(at: commitsDir.appending(path: "\(name).json"))
+    }
 }
 
 struct Clock {
@@ -154,20 +164,13 @@ struct Clock {
     }
 }
 
-extension Env {
-    /// Docker-style short names → fully qualified references.
-    /// `python:3.12-alpine` → `docker.io/library/python:3.12-alpine`,
-    /// `las7/foo` → `docker.io/las7/foo:latest`.
-    static func normalize(_ ref: String) -> String {
-        var r = ref
-        let firstSeg = r.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? r
-        let looksLikeHost = r.contains("/") && (firstSeg.contains(".") || firstSeg.contains(":") || firstSeg == "localhost")
-        if !looksLikeHost {
-            r = r.contains("/") ? "docker.io/\(r)" : "docker.io/library/\(r)"
-        }
-        // add :latest if no tag or digest after the last path segment
-        let last = r.split(separator: "/").last.map(String.init) ?? r
-        if !last.contains(":") && !last.contains("@") { r += ":latest" }
-        return r
-    }
+let traceEnabled = ProcessInfo.processInfo.environment["HAKO_TRACE"] != nil
+let traceClock = Clock()
+func trace(_ msg: @autoclosure () -> String) {
+    guard traceEnabled else { return }
+    FileHandle.standardError.write(Data("[hako +\(Int(traceClock.ms))ms] \(msg())\n".utf8))
+}
+
+func warn(_ msg: String) {
+    FileHandle.standardError.write(Data("hako: \(msg)\n".utf8))
 }

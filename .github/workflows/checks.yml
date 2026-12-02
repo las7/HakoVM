@@ -1,0 +1,36 @@
+name: Checks
+
+# The hook and the Python client need no Swift build, so they are checked on
+# their own, in about a minute.
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**.py'
+      - '.github/workflows/checks.yml'
+  pull_request:
+    paths:
+      - '**.py'
+      - '.github/workflows/checks.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  python:
+    # On macOS because hako, and the path rules the hook applies, are macOS-only.
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Python version
+        run: python3 --version
+      - name: Compile every Python file
+        run: git ls-files -z '*.py' | xargs -0 python3 -m py_compile
+      - name: Hook decisions
+        run: python3 hooks/test_hook.py

@@ -1,24 +1,69 @@
 name: Build
 
+# Runs only when something that is compiled changes. Docs changes need no
+# build; the hook and the Python client have their own, much shorter, check.
 on:
   push:
     branches: [main]
+    paths:
+      - 'Sources/**'
+      - 'Tests/**'
+      - 'Package.swift'
+      - 'Package.resolved'
+      - 'signing/**'
+      - '.github/workflows/build.yml'
   pull_request:
+    paths:
+      - 'Sources/**'
+      - 'Tests/**'
+      - 'Package.swift'
+      - 'Package.resolved'
+      - 'signing/**'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+# A newer push to a pull request replaces its run in progress. Runs on main are
+# never cancelled: they are the ones that save the cache.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
-    # Compiles and signs only. GitHub's macOS runners are themselves VMs and
-    # cannot boot nested Virtualization.framework guests.
+    # Compiles, signs and runs the unit tests. GitHub's macOS runners are
+    # themselves VMs and cannot boot nested Virtualization.framework guests, so
+    # anything that needs a VM (scripts/redteam.sh) runs on a developer's Mac.
     runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Select Xcode
         run: sudo xcode-select -s /Applications/Xcode_26.app || true
       - name: Swift version
-        run: swift --version
+        id: swift
+        run: |
+          swift --version
+          echo "id=$(swift --version 2>&1 | shasum -a 256 | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      # The dependencies are nearly all of the build time, and they change only
+      # with Package.resolved or the compiler. The cache is saved by runs on
+      # main and restored by pull requests, which cannot write to it.
+      - name: Restore the dependency build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build
+          key: spm-debug-${{ runner.os }}-${{ steps.swift.outputs.id }}-${{ hashFiles('Package.resolved') }}
+      # One build serves the tests and the binary. The optimised build is made
+      # by the release workflow, from scratch and without a cache.
       - name: Build
-        run: swift build -c release --product hako
+        run: swift build --build-tests
+      - name: Unit tests
+        run: swift test --skip-build
       - name: Sign
-        run: make sign
+        run: codesign --force --sign - --timestamp=none --entitlements=signing/vz.entitlements .build/debug/hako
       - name: Smoke
-        run: .build/release/hako --help
+        run: |
+          .build/debug/hako --version
+          .build/debug/hako --help
