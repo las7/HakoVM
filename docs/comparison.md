@@ -2,7 +2,7 @@
 
 Every option for isolating code on a Mac makes a different trade between
 boundary strength, startup time, and how much machinery you carry around.
-Numbers below were measured on one M4 MacBook, macOS 26.4, same day, same
+The other runtimes' numbers were not re-measured for 0.4.0. Numbers below were measured on one M4 MacBook, macOS 26.4, same day, same
 alpine 3.20 image. Timings include process launch; treat them as relative.
 
 ## Fresh environment to first command
@@ -39,18 +39,24 @@ thing.
 hako talks straight to the guest init over vsock from the same process.
 The others go through a daemon or an ssh handshake first.
 
-## Memory of the isolation layer
+## Memory
 
-Host-side resident memory with one idle sandbox up.
+Host-side resident memory of the runtime's own processes with one idle sandbox
+up (0.3 comparison run):
 
-| Runtime | Host RSS |
+| Runtime | Host RSS of the runtime |
 |---|---|
-| **hako**, one VM | **~20 MB** (physical footprint) |
+| **hako** process | **~20–35 MB** |
 | Lima hostagent | ~35 MB |
 | Apple `container` daemons + runtime | ~85 MB |
 | Docker Desktop backend + UI | ~430 MB |
 
-Guest memory is separate and set per sandbox; alpine idles at ~30 MB inside.
+That is not the whole cost of a hako sandbox. The guest's memory lives in a
+separate Virtualization.framework process, one per VM, and counts for as much
+as the guest kernel has touched: about 300 MB resident for an idle alpine
+guest (280 MB with `--memory 256`, 306 MB with the default 1 GiB; measured on
+0.4.0, macOS 27.3). Plan roughly 0.3 GB of host memory per parked sandbox.
+Docker's figure above includes its VM; hako's first row does not.
 
 ## What the numbers do not show
 

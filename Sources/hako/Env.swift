@@ -8,7 +8,7 @@ import Logging
 
 /// Where hako keeps everything on the host, and how it reaches Apple's framework.
 enum Env {
-    static let version = "0.4.0-dev"
+    static let version = "0.4.0"
 
     /// Data directory. `HAKO_HOME` moves it, for tests and for a second store.
     static let root: URL = {
