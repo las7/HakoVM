@@ -30,8 +30,12 @@ for cid,port in [(2,1024),(2,8080),(1,1024),(3,1024)]:
   check "G3 no host vsock service answers the guest" '! echo "$out" | grep -q CONNECTED' "$out"
 else echo "SKIP  G3 (no py-deps commit)"; fi
 
-out=$($B run --lean -- /bin/sh -c 'wget -q -T 2 -O- http://1.1.1.1 >/dev/null 2>&1 && echo REACHED; ls /sys/class/net | grep -c "^eth"' 2>&1)
-check "G2 no network interface unless --network" '! echo "$out" | grep -q REACHED && echo "$out" | tail -1 | grep -qx 0' "$out"
+# Lean guests have no /sys, so interfaces are read from /proc/net/dev. The run
+# with --network is the positive control: the same count must see eth0 there.
+nics='tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d " " | grep -c "^eth"'
+out=$($B run --lean -- /bin/sh -c "wget -q -T 2 -O- http://1.1.1.1 >/dev/null 2>&1 && echo REACHED; $nics" 2>/dev/null)
+ctl=$($B run --lean --network -- /bin/sh -c "$nics" 2>/dev/null)
+check "G2 no network interface unless --network" '! echo "$out" | grep -q REACHED && [ "$(echo "$out" | tail -1)" = 0 ] && [ "$ctl" = 1 ]' "without: $out | with --network: $ctl"
 
 # --- shared directories -------------------------------------------------------
 $B run --lean --mount "$RT/share:/work" -- /bin/sh -c "ln -s /etc/passwd /work/a; ln -s ../outside.txt /work/b; ln -s ../not-yet.txt /work/c; ln -s $RT/not-yet-abs.txt /work/d; echo x > /work/f; ln -s f /work/ok" 2>/dev/null
