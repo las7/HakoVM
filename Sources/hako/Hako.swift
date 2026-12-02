@@ -132,7 +132,13 @@ struct Run: AsyncParsableCommand {
     @Option(name: .long, help: "Kill the command after N seconds (exit 124)") var timeout: Int?
     @Option(name: .long, help: "KEY=VALUE for the guest process, repeatable") var env: [String] = []
     @Flag(name: .long, help: "Capture output and print one JSON object instead of streaming") var json = false
+    @Flag(name: [.customShort("t"), .long], help: "Attach this terminal to the command (interactive shell)") var tty = false
     @Argument(parsing: .captureForPassthrough) var command: [String] = ["/bin/sh", "-c", "uname -a"]
+
+    func validate() throws {
+        if tty && json { throw ValidationError("--tty and --json cannot be combined") }
+        if tty && isatty(STDIN_FILENO) == 0 { throw ValidationError("--tty needs an interactive terminal on stdin") }
+    }
 
     func run() async throws {
         // Watchdog: if teardown ever wedges past the deadline, exit anyway. The
@@ -145,7 +151,7 @@ struct Run: AsyncParsableCommand {
                 Darwin.exit(124)
             }
         }
-        let r = try await Sandbox.run(opts: opts, cwd: cwd, command: command, env: env, timeout: timeout, commit: commit, stream: !json)
+        let r = try await Sandbox.run(opts: opts, cwd: cwd, command: command, env: env, timeout: timeout, commit: commit, stream: !json, tty: tty)
         if json {
             let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys]
             print(String(decoding: try enc.encode(r), as: UTF8.self))

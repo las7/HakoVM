@@ -1,5 +1,6 @@
 import ArgumentParser
 import Containerization
+import ContainerizationOS
 import Foundation
 import Logging
 
@@ -37,9 +38,11 @@ func trace(_ msg: @autoclosure () -> String) {
 enum Sandbox {
     /// Boot a fresh VM, run one command, tear down. `stream` writes output live
     /// to the host terminal; when false, output is captured into the result.
+    /// `tty` attaches the host terminal (raw mode, stdin, window size) to the
+    /// guest process; it implies streaming and merges stderr into the pty.
     static func run(
         opts: CommonOptions, cwd: String, command: [String], env: [String] = [],
-        timeout: Int?, commit: String?, stream: Bool
+        timeout: Int?, commit: String?, stream: Bool, tty: Bool = false
     ) async throws -> RunResult {
         let total = Clock()
         let log = Env.makeLogger(verbose: opts.verbose)
@@ -67,14 +70,34 @@ enum Sandbox {
 
         let out = BufferWriter(), err = BufferWriter()
         let argv = command.first == "--" ? Array(command.dropFirst()) : command
+        let term: Terminal? = tty ? try Terminal.current : nil
         let proc = try await container.exec("main") { p in
             p.arguments = argv
             p.workingDirectory = cwd
             p.environmentVariables += env
-            p.stdout = stream ? HandleWriter(.standardOutput) : out
-            p.stderr = stream ? HandleWriter(.standardError) : err
+            if let term {
+                p.setTerminalIO(terminal: term)
+            } else {
+                p.stdout = stream ? HandleWriter(.standardOutput) : out
+                p.stderr = stream ? HandleWriter(.standardError) : err
+            }
         }
+        // Raw mode only for the life of the guest process; restored on every exit path.
+        if let term { try term.setraw() }
+        defer { term?.tryReset() }
         try await proc.start()
+        var resizeTask: Task<Void, Never>? = nil
+        if let term {
+            try? await proc.resize(to: try term.size)
+            let winch = AsyncSignalHandler.create(notify: [SIGWINCH])
+            resizeTask = Task {
+                for await _ in winch.signals {
+                    guard let size = try? term.size else { continue }
+                    try? await proc.resize(to: size)
+                }
+            }
+        }
+        defer { resizeTask?.cancel() }
         var timedOut = false
         var status: ExitStatus
         // The agent-side timeout is unreliable when the guest is starved (fork
