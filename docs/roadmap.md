@@ -12,7 +12,7 @@ Order matters. Each step is used for real before the next starts.
 | 1 | **Overlay workspace.** The guest works on a copy-on-write view of the project; hako shows the diff and applies it on request. Closes the in-run window of a writable share and makes "review what the agent changed" the default. | next |
 | 2 | **Egress allowlist.** `--network` through a host-side proxy with hostname allowlists, and no route to the Mac's own services. | |
 | 3 | **Warm pool** for one-shot runs: `hako run` at exec latency. | |
-| 4 | Interactive terminal (`hako run -t`, `hako exec -t`). | |
+| 4 | Interactive terminal: `hako run -t` is done; `hako exec -t` is open. | |
 | 5 | Adapters for eval frameworks (Inspect's sandbox interface and similar) on top of the Python client. | |
 | 6 | Credential broker: the guest asks the host to make an authenticated request; the secret never enters the VM. | |
 | 7 | Browser profile with request/response evidence capture; MCP-host profile. | |

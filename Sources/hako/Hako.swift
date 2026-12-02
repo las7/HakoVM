@@ -1,6 +1,7 @@
 import ArgumentParser
 import Containerization
 import ContainerizationOCI
+import ContainerizationOS
 import CryptoKit
 import Foundation
 import HakoCore
@@ -46,6 +47,8 @@ struct CommonOptions: ParsableArguments {
     @Flag(name: .long, help: "Lean guest: less VM memory overhead, minimal mounts, no masked paths") var lean = false
     @Option(name: .long, help: "Also put this path (relative to each writable share) back after the run. Repeatable.") var protect: [String] = []
     @Flag(name: .long, help: "Do not put git config, git hooks and tool settings in writable shares back after the run") var noProtect = false
+    @Flag(name: .long, help: "All Linux capabilities and no masked or read-only /proc paths in the guest, e.g. to run dockerd. The VM is still the boundary.") var privileged = false
+    @Flag(name: .long, help: "Boot /sbin/init (systemd) as the guest's main process, so systemctl works. Implies --privileged; the image must contain systemd.") var systemd = false
 
     func spec() throws -> SandboxSpec {
         var s = SandboxSpec()
@@ -55,6 +58,7 @@ struct CommonOptions: ParsableArguments {
         s.network = network; s.lean = lean
         s.kernelArgs = kernelArg; s.kernel = kernel; s.verbose = verbose
         s.protect = !noProtect; s.extraProtected = protect
+        s.privileged = privileged; s.systemd = systemd
         for m in s.mounts where !m.readOnly {
             if let why = HostPath.broadShareReason(m.host) {
                 warn("warning: sharing \(m.host) writable: \(why). The guest can change anything in it. Share a project directory, or add :ro.")
@@ -128,6 +132,7 @@ struct Run: AsyncParsableCommand {
     @Flag(name: [.customShort("i"), .customLong("stdin")], help: "Forward hako's standard input to the command") var forwardStdin = false
     @Option(name: .long, help: "With --json: bytes of stdout, and of stderr, to keep") var maxOutput: Int = Sandbox.defaultMaxOutput
     @Flag(name: .long, help: "Print guest output to a terminal unfiltered (control sequences included)") var raw = false
+    @Flag(name: [.customShort("t"), .customLong("tty")], help: "Attach this terminal to the command, for an interactive shell. Cursor control passes; clipboard, title and terminal queries are dropped unless --raw.") var tty = false
     @Argument(parsing: .captureForPassthrough) var command: [String] = ["/bin/sh", "-c", "uname -a"]
 
     func run() async throws {
@@ -137,6 +142,7 @@ struct Run: AsyncParsableCommand {
             let grace = Double(t) + 30
             Task.detached {
                 try? await Task.sleep(for: .seconds(grace))
+                RawTerminal.restore()
                 warn("watchdog fired after \(Int(grace))s; exiting")
                 Darwin.exit(124)
             }
@@ -147,12 +153,17 @@ struct Run: AsyncParsableCommand {
             if let t = timeout, t < 1 { throw HakoError("--timeout must be at least 1 second") }
             guard maxOutput >= 0 else { throw HakoError("--max-output must not be negative") }
             for e in env where !e.contains("=") { throw HakoError("--env '\(e)' must be KEY=VALUE") }
+            if tty && json { throw HakoError("-t cannot be combined with --json") }
+            if tty && (isatty(STDIN_FILENO) == 0 || isatty(STDOUT_FILENO) == 0) {
+                throw HakoError("-t needs a terminal on stdin and stdout; use -i to forward piped input")
+            }
             let argv = command.first == "--" ? Array(command.dropFirst()) : command
             r = try await Sandbox.run(
                 spec: try opts.spec(),
                 request: ExecRequest(argv: argv, cwd: cwd, env: env, timeout: timeout),
                 commit: commit, stream: !json, raw: raw,
-                stdin: forwardStdin ? HandleStream(handle: .standardInput) : nil,
+                stdin: forwardStdin && !tty ? HandleStream(handle: .standardInput) : nil,
+                terminal: tty ? try Terminal(descriptor: STDIN_FILENO) : nil,
                 maxOutput: maxOutput)
         } catch {
             r = .failure(String(describing: error), totalMs: Int(started.ms))

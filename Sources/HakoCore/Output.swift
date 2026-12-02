@@ -70,19 +70,45 @@ public final class CappedBuffer: @unchecked Sendable {
 /// (SGR) sequences pass. Everything else that a terminal would act on is
 /// dropped: window title and clipboard writes (OSC), device queries whose
 /// answers are typed into the host shell, cursor movement, mode changes.
+///
+/// `interactive` is for a guest attached to the terminal (`hako run -t`): what
+/// a shell or a full-screen program needs to draw also passes (cursor movement,
+/// erasing, scrolling regions, modes such as the alternate screen, two-byte
+/// escapes, bell). Still dropped: OSC, DCS, APC, PM and SOS strings (clipboard,
+/// title, hyperlinks, graphics, settings queries), every CSI sequence that makes
+/// the terminal send a reply, ESC Z (identify) and ENQ (answerback).
+///
 /// Feed it chunks in order; state carries across chunk boundaries.
 public struct TerminalFilter: Sendable {
     private enum State: Sendable {
         case ground
         case esc                 // saw ESC
+        case escIntermediate(UInt8)  // ESC followed by 0x20-0x2F, e.g. ESC ( B (interactive only)
         case csi([UInt8])        // ESC [ ... (collecting to decide on the final byte)
         case string              // OSC / DCS / APC / PM / SOS body, dropped until BEL or ST
         case stringEsc           // saw ESC inside a string (possible ST)
         case c2                  // saw 0xC2, next byte decides (C1 controls are C2 80..9F in UTF-8)
     }
     private var state: State = .ground
+    private let interactive: Bool
 
-    public init() {}
+    public init(interactive: Bool = false) { self.interactive = interactive }
+
+    /// CSI sequences after which a terminal sends bytes back, as if typed: device
+    /// attributes and status, window reports, mode and setting requests, and the
+    /// version and keyboard-protocol queries. Those bytes would reach the guest,
+    /// or the host shell once hako has exited.
+    static func csiReplies(_ params: [UInt8], _ final: UInt8) -> Bool {
+        let first = params.first
+        switch final {
+        case 0x63, 0x6E, 0x74, 0x78: return true                    // c n t x
+        case 0x70, 0x77: return params.contains(0x24)               // $p DECRQM, $w DECRQPSR
+        case 0x71: return first == 0x3E                             // >q XTVERSION
+        case 0x6D, 0x75, 0x53: return first == 0x3F                 // ?m ?u ?S queries
+        case 0x79: return params.contains(0x2A)                     // *y DECRQCRA
+        default: return false
+        }
+    }
 
     public mutating func filter(_ input: Data) -> Data {
         var out = Data(capacity: input.count)
@@ -97,6 +123,8 @@ public struct TerminalFilter: Sendable {
             case 0x1B: state = .esc
             case 0xC2: state = .c2
             case 0x09, 0x0A, 0x0D, 0x08: out.append(b)
+            case 0x07 where interactive, 0x0E where interactive, 0x0F where interactive:
+                out.append(b)                                        // bell, charset shifts
             case 0x00...0x1F, 0x7F: break
             default: out.append(b)
             }
@@ -105,14 +133,24 @@ public struct TerminalFilter: Sendable {
             case 0x5B: state = .csi([])                              // [
             case 0x5D, 0x50, 0x5F, 0x5E, 0x58: state = .string       // ] P _ ^ X
             case 0x1B: state = .esc
+            case 0x20...0x2F where interactive: state = .escIntermediate(b)
+            case 0x5A: state = .ground                               // ESC Z asks the terminal to identify itself
+            case 0x30...0x7E where interactive:                      // ESC 7, ESC 8, ESC M, ESC =, ...
+                out.append(contentsOf: [0x1B, b]); state = .ground
             default: state = .ground                                 // two-byte escape, dropped
             }
+        case .escIntermediate(let i):
+            if b >= 0x30 && b <= 0x7E { out.append(contentsOf: [0x1B, i, b]); state = .ground }
+            else if b == 0x1B { state = .esc }
+            else { state = .ground }
         case .csi(var params):
             if b >= 0x40 && b <= 0x7E {
-                // Final byte. Keep colour and style only.
-                if b == 0x6D, params.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x3B || $0 == 0x3A }) {
-                    out.append(contentsOf: [0x1B, 0x5B]); out.append(contentsOf: params); out.append(b)
-                }
+                // Final byte. Keep colour and style only, or in interactive mode
+                // everything that does not make the terminal answer.
+                let keep = interactive
+                    ? !Self.csiReplies(params, b)
+                    : b == 0x6D && params.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x3B || $0 == 0x3A })
+                if keep { out.append(contentsOf: [0x1B, 0x5B]); out.append(contentsOf: params); out.append(b) }
                 state = .ground
             } else if b == 0x1B {
                 state = .esc

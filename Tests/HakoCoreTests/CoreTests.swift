@@ -141,6 +141,49 @@ import Testing
     }
 }
 
+@Suite struct InteractiveTerminalFilterTests {
+    func run(_ chunks: [String]) -> String {
+        var f = TerminalFilter(interactive: true)
+        var out = Data()
+        for c in chunks { out.append(f.filter(Data(c.utf8))) }
+        return String(decoding: out, as: UTF8.self)
+    }
+    @Test func whatAShellAndAnEditorDrawWithPasses() {
+        for s in ["\u{1B}[2J\u{1B}[H", "\u{1B}[?1049h", "\u{1B}[?1049l", "\u{1B}[10;20H", "\u{1B}[K", "\u{1B}[1;24r",
+                  "\u{1B}[2 q", "\u{1B}[?25l", "\u{1B}[?2004h", "\u{1B}[38;5;196m", "\u{1B}[>1u", "\u{1B}[u",
+                  "\u{1B}7", "\u{1B}8", "\u{1B}M", "\u{1B}=", "\u{1B}>", "\u{1B}(0", "\u{1B}(B", "\u{07}", "\u{0E}\u{0F}"] {
+            #expect(run(["a" + s + "b"]) == "a" + s + "b", "\(s.debugDescription)")
+        }
+    }
+    @Test func clipboardTitleAndOtherStringsAreDropped() {
+        #expect(run(["\u{1B}]52;c;Z3Vlc3Q=\u{07}ok"]) == "ok")
+        #expect(run(["\u{1B}]0;title\u{1B}\\ok"]) == "ok")
+        #expect(run(["\u{1B}]11;?\u{07}ok"]) == "ok")                // background colour query
+        #expect(run(["\u{1B}P$qm\u{1B}\\ok"]) == "ok")            // DECRQSS
+        #expect(run(["\u{1B}_Gf=24;AAAA\u{1B}\\ok"]) == "ok")     // APC graphics
+    }
+    @Test func sequencesThatMakeTheTerminalAnswerAreDropped() {
+        for s in ["\u{1B}[c", "\u{1B}[0c", "\u{1B}[>c", "\u{1B}[=c", "\u{1B}[5n", "\u{1B}[6n", "\u{1B}[?6n",
+                  "\u{1B}[21t", "\u{1B}[14t", "\u{1B}[8;50;100t", "\u{1B}[x", "\u{1B}[?1$p", "\u{1B}[>q",
+                  "\u{1B}[?u", "\u{1B}[?4m", "\u{1B}[?1;1S", "\u{1B}[1;1;1;1;1;1*y", "\u{1B}Z", "\u{05}"] {
+            #expect(run(["a" + s + "b"]) == "ab", "\(s.debugDescription)")
+        }
+    }
+    @Test func splitAcrossChunksAndEightBitFormsAreHandled() {
+        #expect(run(["a\u{1B}[", "6", "n", "b"]) == "ab")
+        #expect(run(["a\u{1B}", "(", "0b"]) == "a\u{1B}(0b")
+        #expect(run(["a\u{1B}]52;c;", "eA==", "\u{07}b"]) == "ab")
+        var f = TerminalFilter(interactive: true)
+        // 8-bit CSI 6n (C2 9B in UTF-8) is a query; 8-bit CSI 2J is passed as ESC [ 2J.
+        #expect(f.filter(Data([0x61, 0xC2, 0x9B, 0x36, 0x6E, 0x62])) == Data([0x61, 0x62]))
+        #expect(f.filter(Data([0xC2, 0x9B, 0x32, 0x4A])) == Data([0x1B, 0x5B, 0x32, 0x4A]))
+    }
+    @Test func theDefaultModeIsUnchanged() {
+        var f = TerminalFilter()
+        #expect(f.filter(Data("a\u{1B}[2J\u{1B}7\u{07}b".utf8)) == Data("ab".utf8))
+    }
+}
+
 @Suite struct GitConfigTests {
     let base = """
     [core]

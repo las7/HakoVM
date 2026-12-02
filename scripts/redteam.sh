@@ -92,5 +92,13 @@ out=$(printf '%s\n' \
 check "H4 the MCP server refuses bad sizes, network, mounts and unknown images, and keeps serving" \
   '[ "$(echo "$out" | grep -c "\"isError\":true")" = 4 ] && echo "$out" | grep -q "alive"' "$(echo "$out" | cut -c1-200)"
 
+# --privileged and --systemd are CLI-only. A model must not be able to ask for them.
+out=$(printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hako_run","arguments":{"command":"true","privileged":true}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sandbox_start","arguments":{"systemd":true}}}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hako_run","arguments":{"command":"grep CapEff /proc/self/status"}}}' | $B mcp 2>/dev/null)
+check "H5 MCP cannot ask for --privileged or --systemd, and its commands run without all capabilities" \
+  '[ "$(echo "$out" | grep -c "unknown argument")" = 2 ] && echo "$out" | grep -q CapEff && ! echo "$out" | grep -q 1ffffffffff' "$(echo "$out" | cut -c1-200)"
+
 echo; [ $fails -eq 0 ] && echo "all checks passed" || echo "$fails check(s) FAILED"
 exit $fails

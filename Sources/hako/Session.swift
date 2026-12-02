@@ -1,6 +1,7 @@
 import Containerization
 import ContainerizationError
 import ContainerizationOCI
+import ContainerizationOS
 import Darwin
 import Foundation
 import HakoCore
@@ -24,6 +25,13 @@ struct SandboxSpec: Sendable, Codable {
     var extraProtected: [String] = []
     /// Fetch the image from its registry when it is not in the local store.
     var allowPull = true
+    /// All Linux capabilities and no masked or read-only /proc paths for every
+    /// guest process. The VM is still the boundary. CLI only: never set from MCP.
+    var privileged = false
+    /// Boot /sbin/init (systemd) as the guest's main process. Implies `privileged`.
+    var systemd = false
+
+    var allCapabilities: Bool { privileged || systemd }
 
     static let cpuRange = 1...max(1, ProcessInfo.processInfo.activeProcessorCount)
     static let memoryRange: ClosedRange<UInt64> = 64...UInt64(max(64, ProcessInfo.processInfo.physicalMemory / 1_048_576))
@@ -35,6 +43,7 @@ struct SandboxSpec: Sendable, Codable {
         guard Self.fsSizeRange.contains(fsSizeMiB) else { throw HakoError("--fs-size must be between 64 and \(Self.fsSizeRange.upperBound) MiB") }
         for m in mounts { try m.validateOnDisk() }
         if let from { try CommitName.validate(from) }
+        if systemd && lean { throw HakoError("--systemd cannot be combined with --lean: systemd needs /sys and cgroups, which a lean guest does not mount") }
     }
 }
 
@@ -70,6 +79,8 @@ actor Session {
     nonisolated let imageRef: String
     nonisolated let sizeInBytes: UInt64
     nonisolated let started = Date()
+    /// Things the user should know about the boot, for the caller to print.
+    nonisolated let notes: [String]
 
     private var mgr: ContainerManager
     private let container: LinuxContainer
@@ -84,9 +95,9 @@ actor Session {
     private(set) var running = 0
 
     private init(id: String, spec: SandboxSpec, bootMs: Int, imageRef: String, sizeInBytes: UInt64, mgr: ContainerManager,
-                 container: LinuxContainer, runfs: URL, vm: (any VirtualMachineInstance)?, guards: [ShareGuard.Snapshot]) {
+                 container: LinuxContainer, runfs: URL, vm: (any VirtualMachineInstance)?, guards: [ShareGuard.Snapshot], notes: [String]) {
         self.id = id; self.spec = spec; self.bootMs = bootMs; self.imageRef = imageRef; self.sizeInBytes = sizeInBytes
-        self.mgr = mgr; self.container = container; self.runfs = runfs; self.vm = vm; self.guards = guards
+        self.mgr = mgr; self.container = container; self.runfs = runfs; self.vm = vm; self.guards = guards; self.notes = notes
     }
 
     /// Boots a VM for `spec` and returns once its guest agent accepts commands.
@@ -138,7 +149,7 @@ actor Session {
         let container = try await mgr.create(id, image: img, rootfs: rootfs, networking: spec.network, vm: vmRes) { cfg in
             cfg.cpus = spec.cpus
             cfg.memoryInBytes = spec.memoryMiB * 1_048_576
-            cfg.process.arguments = ["/bin/sh", "-c", "exec sleep infinity"]
+            cfg.process.arguments = spec.systemd ? ["/sbin/init"] : ["/bin/sh", "-c", "exec sleep infinity"]
             if spec.lean {
                 cfg.mounts = [
                     .any(type: "proc", source: "proc", destination: "/proc"),
@@ -146,6 +157,17 @@ actor Session {
                     .any(type: "devpts", source: "devpts", destination: "/dev/pts", options: ["nosuid", "noexec", "newinstance", "gid=5", "mode=0620", "ptmxmode=0666"]),
                     .any(type: "tmpfs", source: "tmpfs", destination: "/dev/shm", options: ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]),
                 ]
+                cfg.maskedPaths = []
+                cfg.readonlyPaths = []
+            }
+            if spec.systemd {
+                cfg.process.environmentVariables.append("container=hako")
+                cfg.mounts.append(.any(type: "tmpfs", source: "tmpfs", destination: "/run", options: ["nosuid", "nodev", "mode=755"]))
+                cfg.mounts.append(.any(type: "tmpfs", source: "tmpfs", destination: "/run/lock", options: ["nosuid", "nodev", "noexec", "mode=1777"]))
+                cfg.mounts.append(.any(type: "tmpfs", source: "tmpfs", destination: "/tmp", options: ["nosuid", "nodev", "mode=1777"]))
+            }
+            if spec.allCapabilities {
+                cfg.process.capabilities = .allCapabilities
                 cfg.maskedPaths = []
                 cfg.readonlyPaths = []
             }
@@ -164,14 +186,58 @@ actor Session {
         } catch {
             try? await container.stop()
             try? mgr.delete(id)
+            if spec.systemd { throw HakoError("--systemd: could not start /sbin/init (\(error)). The image must contain systemd.") }
             throw error
         }
         trace("booted")
+        var notes: [String] = []
+        if spec.systemd {
+            switch await Self.waitForSystemd(container) {
+            case .ready(let state):
+                if state != "running" { notes.append("systemd is up but reports \(state); `systemctl --failed` lists the units that did not start") }
+            case .noSystemctl:
+                try? await container.stop()
+                try? mgr.delete(id)
+                throw HakoError("--systemd: the image has no systemctl; install systemd and systemd-sysv in it first")
+            case .notReady(let why):
+                notes.append("systemd did not finish booting within \(Int(Self.systemdWait)) s (\(why)); running the command anyway")
+            }
+        }
         // Hypervisor-level handle for a hard stop when the guest agent is unresponsive.
         let vm = try? await container.withVirtualMachineInstance { $0 }
         keepDir = true
         return Session(id: id, spec: spec, bootMs: Int(tBoot.ms), imageRef: ref, sizeInBytes: size, mgr: mgr,
-                       container: container, runfs: runfs, vm: vm, guards: guards)
+                       container: container, runfs: runfs, vm: vm, guards: guards, notes: notes)
+    }
+
+    static let systemdWait = 30.0
+
+    enum SystemdBoot { case ready(String), noSystemctl, notReady(String) }
+
+    /// Waits until systemd says boot is finished. "degraded" counts as finished:
+    /// some unit failed, which is common in a VM without the hardware it expects.
+    private static func waitForSystemd(_ container: LinuxContainer) async -> SystemdBoot {
+        trace("waiting for systemd")
+        let out = BufferWriter(limit: 4096)
+        let r: Bounded<Int32> = await withDeadline(systemdWait) {
+            let p = try await container.exec("systemd-ready") { c in
+                c.arguments = ["/bin/sh", "-c",
+                               "command -v systemctl >/dev/null || exit 127; until [ -S /run/systemd/private ]; do sleep 0.05; done; systemctl is-system-running --wait"]
+                c.capabilities = .allCapabilities
+                c.stdout = out
+            }
+            try await p.start()
+            let st = try await p.wait()
+            try? await p.delete()
+            return st.exitCode
+        }
+        trace("systemd: \(r)")
+        switch r {
+        case .done(127): return .noSystemctl
+        case .done: return .ready(out.buffer.text.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\n").last.map(String.init) ?? "unknown")
+        case .failed(let why): return .notReady(why)
+        case .expired: return .notReady("timed out")
+        }
     }
 
     /// How long the sandbox has had no command running, or nil while one runs.
@@ -188,22 +254,56 @@ actor Session {
     /// Runs one command in the VM. Output goes to the given writers as it arrives.
     /// A command that outlives its timeout is killed and reported with exit 124;
     /// if the guest no longer answers, the whole VM is stopped.
-    func exec(_ req: ExecRequest, stdout: any Writer, stderr: any Writer, stdin: (any ReaderStream)? = nil) async throws -> ExecOutcome {
+    ///
+    /// With `terminal`, the command gets a pseudo-terminal: it reads keys from
+    /// `terminal`, which is put in raw mode while the command runs, and writes
+    /// its output (stdout and stderr together) to `stdout`. The window size
+    /// follows the host terminal.
+    func exec(_ req: ExecRequest, stdout: any Writer, stderr: any Writer, stdin: (any ReaderStream)? = nil,
+              terminal: Terminal? = nil) async throws -> ExecOutcome {
         guard !stopped, !dead else { throw HakoError("sandbox \(id) is no longer running") }
         guard !req.argv.isEmpty else { throw HakoError("no command given") }
         seq += 1; running += 1
         lastUsed = .now
         defer { running -= 1; lastUsed = .now }
         let t = Clock()
+        let caps = spec.allCapabilities
         let proc = try await container.exec("x\(seq)") { p in
             p.arguments = req.argv
             p.workingDirectory = req.cwd
             p.environmentVariables += req.env
-            p.stdin = stdin
-            p.stdout = stdout
-            p.stderr = stderr
+            if caps { p.capabilities = .allCapabilities }
+            if let terminal {
+                if !req.env.contains(where: { $0.hasPrefix("TERM=") }) {
+                    let host = ProcessInfo.processInfo.environment["TERM"] ?? ""
+                    p.environmentVariables.append(host.hasSuffix("256color") ? "TERM=xterm-256color" : "TERM=xterm")
+                }
+                p.terminal = true
+                p.stdin = terminal
+                p.stdout = stdout
+            } else {
+                p.stdin = stdin
+                p.stdout = stdout
+                p.stderr = stderr
+            }
+        }
+        var resize: Task<Void, Never>? = nil
+        if let terminal {
+            try RawTerminal.enter(terminal)
+            let winch = AsyncSignalHandler.create(notify: [SIGWINCH])
+            resize = Task {
+                for await _ in winch.signals {
+                    guard let size = try? terminal.size else { continue }
+                    try? await proc.resize(to: size)
+                }
+            }
+        }
+        defer {
+            resize?.cancel()
+            if terminal != nil { RawTerminal.restore() }
         }
         try await proc.start()
+        if let terminal, let size = try? terminal.size { try? await proc.resize(to: size) }
         // The agent-side timeout is unreliable when the guest is starved (fork
         // bomb), so enforce the deadline on the host as well.
         let timeout = req.timeout

@@ -1,4 +1,5 @@
 import Containerization
+import ContainerizationOS
 import Foundation
 import HakoCore
 
@@ -33,23 +34,26 @@ enum Sandbox {
 
     /// Boot a fresh VM, run one command, tear down. With `stream`, output goes
     /// live to the host's stdout and stderr; otherwise it is captured into the
-    /// result, at most `maxOutput` bytes per stream.
+    /// result, at most `maxOutput` bytes per stream. With `terminal` (which
+    /// needs `stream`), the command is attached to that terminal.
     static func run(
         spec: SandboxSpec, request: ExecRequest, commit: String? = nil, overwriteCommit: Bool = true,
-        stream: Bool, raw: Bool = false, stdin: (any ReaderStream)? = nil, maxOutput: Int = defaultMaxOutput
+        stream: Bool, raw: Bool = false, stdin: (any ReaderStream)? = nil, terminal: Terminal? = nil,
+        maxOutput: Int = defaultMaxOutput
     ) async throws -> RunResult {
         let total = Clock()
         if let commit { try CommitName.validate(commit) }
         let session = try await Session.start(spec)
+        for n in session.notes { warn(n) }
         let out = BufferWriter(limit: maxOutput), err = BufferWriter(limit: maxOutput)
         var result = RunResult(exit: 0, bootMs: session.bootMs)
         var outcome: ExecOutcome? = nil
         do {
             outcome = try await session.exec(
                 request,
-                stdout: stream ? HandleWriter(.standardOutput, raw: raw) : out,
+                stdout: stream ? HandleWriter(.standardOutput, raw: raw, interactive: terminal != nil) : out,
                 stderr: stream ? HandleWriter(.standardError, raw: raw) : err,
-                stdin: stdin)
+                stdin: stdin, terminal: stream ? terminal : nil)
         } catch {
             result.exit = 125
             result.error = String(describing: error)

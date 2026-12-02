@@ -165,6 +165,7 @@ struct Up: AsyncParsableCommand {
                 throw HakoError("the sandbox did not start. \(log.trimmingCharacters(in: .whitespacesAndNewlines))")
             }
             if let e = o["error"] as? String { throw HakoError(e) }
+            for n in (o["notes"] as? [String]) ?? [] { warn(n) }
             if ensure { return }
             print(name)
             warn("sandbox \(name) is up (boot \(o["bootMs"] ?? "?") ms). Run: hako exec \(name) -- <command>; stop: hako down \(name)")
@@ -197,7 +198,7 @@ struct Hold: AsyncParsableCommand {
             ready.send(["error": String(describing: error)])
             throw ExitCode(125)
         }
-        ready.send(["ok": true, "name": name, "bootMs": session.bootMs])
+        ready.send(["ok": true, "name": name, "bootMs": session.bootMs, "notes": session.notes])
         // Detach from the pipe `hako up` was reading.
         let devnull = open("/dev/null", O_WRONLY); dup2(devnull, STDOUT_FILENO); close(devnull)
 

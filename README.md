@@ -158,12 +158,15 @@ hako ps | hako down NAME [--commit C]       # list, destroy (optionally saving t
   --cpus 2 --memory 1024 --fs-size 2048     # size the VM
   --lean                                    # minimal guest mounts
   --protect PATH | --no-protect             # add to, or turn off, the share guard
+  --privileged                              # all Linux capabilities in the guest (e.g. dockerd)
+  --systemd                                 # boot systemd as the guest's main process; implies --privileged
 
 # run options
   --commit NAME                             # save the disk if the command exits 0
   --timeout 60                              # kill at 60 s, exit 124
   --json                                    # one JSON object: stdout, stderr, exit, timings
   -i                                        # forward stdin to the command
+  -t                                        # attach this terminal: interactive shell
   --max-output BYTES                        # cap on captured stdout and stderr (default 8 MiB)
 
 hako commit ls | save SANDBOX NAME | rm NAME
@@ -216,6 +219,7 @@ Read the [changelog](CHANGELOG.md) for the defaults that changed.
 | Security model, what was tested, known limits | [docs/security.md](docs/security.md) |
 | Performance and where the time goes | [docs/performance.md](docs/performance.md) |
 | Dependencies: commit, mounts, images | [docs/dependencies.md](docs/dependencies.md) |
+| Interactive shells, systemd and Docker | [docs/systemd-docker.md](docs/systemd-docker.md) |
 | Architecture | [docs/architecture.md](docs/architecture.md) |
 | Design for AI workloads | [docs/design.md](docs/design.md) |
 | vs Docker, Apple container, Lima | [docs/comparison.md](docs/comparison.md) |

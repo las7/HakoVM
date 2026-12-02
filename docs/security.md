@@ -172,6 +172,24 @@ forwarded unless you pass `--env`.
 - **Guest init is fetched by tag.** `vminit:<framework version>` comes from
   Apple's registry by tag and is not pinned by digest in this repository.
 
+## Options that widen what the guest can do
+
+These are command-line options for your own work. The MCP server rejects them
+as unknown arguments, and the Claude Code hook has no way to pass them.
+
+- **`-t`** lets the guest draw on your terminal. Text, colour and cursor
+  control pass. Clipboard writes, window titles, hyperlinks, graphics and every
+  sequence that makes the terminal answer are dropped, unless `--raw`. Your
+  terminal is put back when hako ends, also after a timeout or a signal.
+- **`--privileged` and `--systemd`** give guest processes all capabilities and
+  remove the masked `/proc` paths. The host-side controls are unchanged: the
+  shared init disk is read-only on the host side, `:ro` shares are enforced by
+  the host, and the share guard runs. Inside the guest, root can do anything.
+  With `--network` and a writable share, that is an ordinary Linux machine with
+  access to your directory and your network.
+
+Details: [systemd-docker.md](systemd-docker.md).
+
 ## Reporting
 
 Open a private security advisory on the GitHub repository. See
