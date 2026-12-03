@@ -175,14 +175,13 @@ public enum ShareGuard {
     /// the blocked keys (empty when the edit is acceptable).
     private static func gitConfigVerdict(before: Node, after: Node) -> [String]? {
         guard case .file(let newData, _) = after else { return nil }
-        let oldText: String
+        let oldBytes: [UInt8]
         switch before {
-        case .file(let d, _): oldText = String(decoding: d, as: UTF8.self)
-        case .absent: oldText = ""
+        case .file(let d, _): oldBytes = [UInt8](d)
+        case .absent: oldBytes = []
         default: return nil
         }
-        guard let newText = String(data: newData, encoding: .utf8) else { return ["bytes that are not UTF-8"] }
-        return GitConfig.blockedChanges(from: oldText, to: newText) ?? ["a config git may read differently than hako does"]
+        return GitConfig.blockedChanges(from: oldBytes, to: [UInt8](newData)) ?? ["a config git may read differently than hako does"]
     }
 
     private static func describe(before: Node, after: Node) -> String {
