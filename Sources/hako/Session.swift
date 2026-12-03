@@ -16,7 +16,9 @@ struct SandboxSpec: Sendable, Codable {
     var from: String? = nil
     var cpus: Int = 2
     var memoryMiB: UInt64 = 1024
-    var fsSizeMiB: UInt64 = 2048
+    /// nil: 2048 MiB for an image, the commit's own size with `from`. With `from`, a
+    /// larger value grows the clone on the host before boot.
+    var fsSizeMiB: UInt64? = nil
     var mounts: [MountSpec] = []
     var network = false
     var lean = false
@@ -36,6 +38,8 @@ struct SandboxSpec: Sendable, Codable {
 
     var allCapabilities: Bool { privileged || systemd }
 
+    static let defaultFsSizeMiB: UInt64 = 2048
+
     static let cpuRange = 1...max(1, ProcessInfo.processInfo.activeProcessorCount)
     static let memoryRange: ClosedRange<UInt64> = 64...UInt64(max(64, ProcessInfo.processInfo.physicalMemory / 1_048_576))
     static let fsSizeRange: ClosedRange<UInt64> = 64...1_048_576
@@ -43,7 +47,9 @@ struct SandboxSpec: Sendable, Codable {
     func validate() throws {
         guard Self.cpuRange.contains(cpus) else { throw HakoError("--cpus must be between 1 and \(Self.cpuRange.upperBound)") }
         guard Self.memoryRange.contains(memoryMiB) else { throw HakoError("--memory must be between 64 and \(Self.memoryRange.upperBound) MiB") }
-        guard Self.fsSizeRange.contains(fsSizeMiB) else { throw HakoError("--fs-size must be between 64 and \(Self.fsSizeRange.upperBound) MiB") }
+        if let fsSizeMiB, !Self.fsSizeRange.contains(fsSizeMiB) {
+            throw HakoError("--fs-size must be between 64 and \(Self.fsSizeRange.upperBound) MiB")
+        }
         for m in mounts { try m.validateOnDisk() }
         if let from { try CommitName.validate(from) }
         if systemd && lean { throw HakoError("--systemd cannot be combined with --lean: systemd needs /sys and cgroups, which a lean guest does not mount") }
@@ -131,11 +137,16 @@ actor Session {
 
         if let from = spec.from {
             let meta = try Env.commitMeta(from)
-            ref = meta.image; size = meta.sizeInBytes
+            ref = meta.image; size = spec.fsSizeMiB.map { $0 * 1_048_576 } ?? meta.sizeInBytes
+            guard size >= meta.sizeInBytes else {
+                throw HakoError("--fs-size \(size / 1_048_576) MiB is smaller than commit \(from) (\(meta.sizeInBytes / 1_048_576) MiB); shrinking is not supported")
+            }
+            let tools = size > meta.sizeInBytes ? try Env.requireE2fsTools() : nil
             img = try await Env.image(ref, pull: false, store: mgr.imageStore)
             try Env.clone(try Env.commitPath(from), to: runfs)
+            if let tools { try await blocking { try Env.grow(runfs, to: size, with: tools) } }
         } else {
-            ref = ImageRef.normalize(spec.image); size = spec.fsSizeMiB * 1_048_576
+            ref = ImageRef.normalize(spec.image); size = (spec.fsSizeMiB ?? SandboxSpec.defaultFsSizeMiB) * 1_048_576
             img = try await Env.image(ref, pull: spec.allowPull, store: mgr.imageStore)
             let snaps = try Env.snapshots(sizeInBytes: size)
             try await snaps.unpack(img)

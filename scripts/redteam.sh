@@ -96,6 +96,23 @@ pkill -9 -f "run --lean --mount $K:$K"
 for _ in $(seq 1 100); do [ -e "$K/.git/hooks/pre-commit" ] || break; sleep 0.1; done
 check "H6 a hako killed mid-run still gets its writable share cleaned up" '[ -e "$K/planted" ] && [ ! -e "$K/.git/hooks/pre-commit" ]'
 
+# e2fsck reads E2FSCK_CONFIG and exits on a syntax error in it, so it stands in for
+# a host file an exploited tool would read. The unsandboxed run is the positive control.
+E2=""; for d in $(echo "$PATH" | tr : ' ') /opt/homebrew/opt/e2fsprogs/sbin /usr/local/opt/e2fsprogs/sbin; do
+  [ -x "$d/e2fsck" ] && [ -x "$d/resize2fs" ] && { E2=$d; break; }; done
+if [ -n "$E2" ] && [ -x "$E2/mkfs.ext4" ]; then
+  GH="$RT/grow-home"; mkdir -p "$GH/commits"; printf '[options\n' > "$RT/e2fsck.conf"
+  truncate -s 64m "$GH/commits/g.ext4" && "$E2/mkfs.ext4" -q -F "$GH/commits/g.ext4"
+  printf '{"image":"x","sizeInBytes":67108864,"created":"2026-01-01T00:00:00Z"}' > "$GH/commits/g.json"
+  cp "$GH/commits/g.ext4" "$RT/plain.ext4"
+  E2FSCK_CONFIG="$RT/e2fsck.conf" "$E2/e2fsck" -fn "$RT/plain.ext4" >/dev/null 2>&1; ctl=$?
+  out=$(E2FSCK_CONFIG="$RT/e2fsck.conf" HAKO_HOME="$GH" $B commit resize g --size 128 2>&1)
+  size=$(stat -f %z "$GH/commits/g.ext4")
+  shrink=$(HAKO_HOME="$GH" $B commit resize g --size 64 2>&1)
+  check "H7 e2fsprogs growing a guest-written disk cannot read your files; resize grows and never shrinks" \
+    '[ $ctl -ne 0 ] && [ "$size" = 134217728 ] && echo "$shrink" | grep -q "only grows"' "unsandboxed e2fsck exit $ctl | $out | size $size | $shrink"
+else echo "SKIP  H7 (no e2fsprogs)"; fi
+
 out=$(printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hako_run","arguments":{"command":"true","memory":-1}}}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hako_run","arguments":{"command":"true","network":true}}}' \

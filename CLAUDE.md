@@ -15,6 +15,7 @@ Sources/HakoCore/         # Foundation only, unit-tested, no VM needed
   Guard.swift             # ShareGuard (snapshot/restore protected paths), ShareSweep (outward links, nested git dirs)
   ShareRegistry.swift     # which sandboxes (any process) use which writable share; clean-up when the last one leaves
   ToolArgs.swift          # typed, range-checked access to MCP tool arguments
+  DiskGrow.swift          # E2fsSandbox: sandbox-exec profile for e2fsprogs, otool -L parser, printable tool output
 Sources/hako/
   Hako.swift              # ArgumentParser CLI: setup, run, pull, commit, bench, gc, info; CommonOptions
   Session.swift           # actor Session: boot once, exec many, snapshot, stop (+ share clean-up)
@@ -68,6 +69,15 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
 - `hako setup` downloads `vmlinux-arm64` from this repo's `kernel-6.12`
   release (the tag is historical: the kernel inside reports 6.18.5) and
   verifies `Env.kernelSHA256`.
+- `--fs-size` with `--from` grows the cloned disk on the host before boot, and
+  `hako commit resize` grows a commit in place (`Env.grow`: truncate,
+  `e2fsck -fy`, `resize2fs`, from Homebrew e2fsprogs; `Env.e2fsTools` is the
+  one lookup). Both refuse to shrink. The guest cannot do it: the framework's
+  ext4 formatter sets `sparse_super2`, which the kernel will not resize online.
+  The image is guest-written, so the tools run under `sandbox-exec` with a
+  600 s kill; the profile, the `otool -L` parser and the output sanitizing are
+  `E2fsSandbox` in HakoCore. `hako setup` runs `brew install e2fsprogs` only
+  from a terminal.
 - hako's own failures exit 125 through the `cli {}` wrapper; a timeout is 124.
   `--json` must print exactly one JSON object on every path.
 - Teardown is deadline-bounded (`withDeadline`, `shielded` in HakoCore). A

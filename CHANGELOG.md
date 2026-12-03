@@ -18,6 +18,14 @@
 These options are command-line only; the MCP server rejects them. Contributed
 by Reski Rukmantiyo (#2).
 
+- Growing a disk: `hako commit resize NAME --size MIB` grows a commit in place,
+  and `--fs-size` with `--from` grows that run's clone before boot. Neither
+  shrinks. The guest cannot grow its own root, so hako does it on the host
+  with e2fsprogs, which `hako setup` installs from a terminal. The tools run
+  under `sandbox-exec`, denied by default, with a 600 s limit, because the
+  image is guest-written. Without `--fs-size`, `--from` keeps the commit's
+  size as before.
+
 ### Security
 
 Fixes for issues found in 0.4.0; [docs/security.md](docs/security.md) has the

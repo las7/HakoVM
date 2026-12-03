@@ -218,6 +218,14 @@ forwarded unless you pass `--env`.
   the Containerization framework or in `vminitd` is outside what this project
   can fix. A VM is a strong boundary, not a perfect one: do not run code that
   is built to break hypervisors on a machine you care about.
+- **Growing a disk parses guest-written metadata on the host.** `--fs-size`
+  with `--from` and `hako commit resize` run Homebrew's `e2fsck` and
+  `resize2fs` on a commit image the guest wrote. Each runs under
+  `sandbox-exec`, denied by default: it reads system libraries, its own
+  package and the libraries it links, writes only the image, and is killed
+  after 600 s. Its output is stripped of control characters before hako
+  prints it. An exploited tool could still corrupt that image or spend CPU
+  until the deadline. Prefer not to grow commits made by untrusted code.
 - **Guest init is fetched by tag.** `vminit:<framework version>` comes from
   Apple's registry by tag and is not pinned by digest in this repository.
 
