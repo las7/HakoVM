@@ -10,6 +10,7 @@ workloads. Swift 6, Apple Silicon, macOS 26+.
 Sources/HakoCore/         # Foundation only, unit-tested, no VM needed
   Basics.swift            # HakoError, ImageRef, CommitName, MountSpec, HostPath (kernel-accurate symlink resolve)
   Output.swift            # CappedBuffer (bounded capture), TerminalFilter (escape filtering)
+  Deadline.swift          # withDeadline / shielded: time limits that hold even when the operation ignores cancellation
   GitConfig.swift         # strict git-config parser + allowlist of harmless keys
   Guard.swift             # ShareGuard (snapshot/restore protected paths), SymlinkQuarantine
   ToolArgs.swift          # typed, range-checked access to MCP tool arguments
@@ -20,7 +21,7 @@ Sources/hako/
   Holder.swift            # persistent sandboxes without a daemon: up, _hold, exec, down, ps (Unix socket per sandbox)
   Mcp.swift               # MCP stdio server (hand-rolled JSON-RPC): hako_run, hako_commits, sandbox_*; McpPolicy
   Env.swift               # paths (HAKO_HOME), ContainerManager factory, image store, commits
-  IO.swift                # writers, stdin stream, withDeadline / shielded
+  IO.swift                # writers, stdin stream, raw terminal
 Tests/HakoCoreTests/      # swift test
 python/hakovm/            # stdlib-only client over `hako mcp`; gym.py = Gymnasium-style env
 examples/                 # agent_tools.py, rl_env.py, untrusted_file_triage.py
@@ -64,7 +65,7 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
   verifies `Env.kernelSHA256`.
 - hako's own failures exit 125 through the `cli {}` wrapper; a timeout is 124.
   `--json` must print exactly one JSON object on every path.
-- Teardown is deadline-bounded (`withDeadline`, `shielded` in IO.swift). A
+- Teardown is deadline-bounded (`withDeadline`, `shielded` in HakoCore). A
   fork bomb starves vminitd; the host-side deadline plus `vm.stop()` handles
   it. `HAKO_TRACE=1` prints phase timings to stderr; use it first for any hang.
 - MCP policy lives in `McpPolicy`; every tool argument goes through `ToolArgs`

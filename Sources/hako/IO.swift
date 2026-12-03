@@ -89,34 +89,3 @@ enum RawTerminal {
     }
 }
 
-/// How a bounded operation ended.
-enum Bounded<T: Sendable>: Sendable {
-    case done(T)
-    case failed(String)
-    /// The time ran out, or the surrounding task was cancelled first.
-    case expired
-
-    var value: T? { if case .done(let v) = self { return v } else { return nil } }
-    var finished: Bool { if case .expired = self { return false } else { return true } }
-}
-
-/// Run `op` for at most `seconds`. Cancelling the surrounding task ends the wait at once.
-func withDeadline<T: Sendable>(_ seconds: Double, _ op: @escaping @Sendable () async throws -> T) async -> Bounded<T> {
-    await withTaskGroup(of: Bounded<T>.self) { group in
-        group.addTask {
-            do { return .done(try await op()) } catch { return .failed(String(describing: error)) }
-        }
-        group.addTask {
-            try? await Task.sleep(for: .seconds(seconds))
-            return .expired
-        }
-        let first = await group.next() ?? .expired
-        group.cancelAll()
-        return first
-    }
-}
-
-/// `withDeadline` for cleanup: it runs to its own deadline even when the caller was cancelled.
-func shielded<T: Sendable>(_ seconds: Double, _ op: @escaping @Sendable () async throws -> T) async -> Bounded<T> {
-    await Task.detached { await withDeadline(seconds, op) }.value
-}

@@ -345,7 +345,12 @@ actor Session {
         if !overwrite && Env.commitExists(name) { throw HakoError("a commit named \(name) already exists; pick another name") }
         let container = self.container
         let frozen: Bounded<Void> = await withDeadline(10) { try await container.filesystemOperation(operation: .freeze, path: "/") }
-        guard case .done = frozen else { throw HakoError("could not freeze the guest filesystem for a snapshot") }
+        guard case .done = frozen else {
+            // A freeze that missed its deadline may still land later; undo it.
+            let thawed: Bounded<Void> = await shielded(10) { try await container.filesystemOperation(operation: .thaw, path: "/") }
+            if !thawed.finished { await hardStop() }
+            throw HakoError("could not freeze the guest filesystem for a snapshot")
+        }
         var saveError: Error? = nil
         do { try Env.saveCommit(name, rootfs: runfs, image: imageRef, sizeInBytes: sizeInBytes, overwrite: overwrite) } catch { saveError = error }
         let thawed: Bounded<Void> = await shielded(10) { try await container.filesystemOperation(operation: .thaw, path: "/") }
