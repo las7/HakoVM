@@ -123,6 +123,7 @@ enum LineReader {
 }
 
 actor McpServer {
+    private var startsInFlight = 0
     static let protocolVersions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
     let policy: McpPolicy
@@ -325,14 +326,17 @@ actor McpServer {
 
     private func toolStart(_ a: ToolArgs) async throws -> [String: Any] {
         try a.rejectUnknown(allowed: ["image", "from", "mounts", "network", "memory", "cpus"])
-        guard sessions.count < policy.maxSandboxes else {
-            throw HakoError("\(sessions.count) sandboxes are running, which is the limit; stop one with sandbox_stop first")
+        // Starts in flight count against the limit, or parallel calls would all pass the check.
+        guard sessions.count + startsInFlight < policy.maxSandboxes else {
+            throw HakoError("\(sessions.count + startsInFlight) sandboxes are running or starting, which is the limit; stop one with sandbox_stop first")
         }
+        startsInFlight += 1
+        defer { startsInFlight -= 1 }
         let spec = try spec(from: a)
         let s = try await Session.start(spec, idPrefix: "sb")
-        guard sessions.count < policy.maxSandboxes, !Task.isCancelled else {
+        guard !Task.isCancelled else {
             _ = try? await s.stop(hurry: true)
-            throw HakoError(Task.isCancelled ? "cancelled" : "sandbox limit reached while this one was booting")
+            throw HakoError("cancelled")
         }
         sessions[s.id] = s
         let info: [String: Any] = ["sandbox_id": s.id, "bootMs": s.bootMs, "image": s.imageRef, "cwd": defaultCwd(spec),
