@@ -15,6 +15,9 @@
   for it, so `systemctl` and services such as Docker work. See
   [docs/systemd-docker.md](docs/systemd-docker.md).
 
+- `hako ls`: running `hako up` sandboxes and saved commits in one table, with
+  image, disk size and creation time.
+
 These options are command-line only; the MCP server rejects them. Contributed
 by Reski Rukmantiyo (#2).
 

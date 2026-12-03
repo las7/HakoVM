@@ -13,7 +13,7 @@ struct Hako: AsyncParsableCommand {
         commandName: "hako",
         abstract: "microVM runtime for AI workloads on macOS",
         version: Env.version,
-        subcommands: [Setup.self, Run.self, Up.self, Exec.self, Down.self, Ps.self, Pull.self, Commit.self, Mcp.self, Bench.self, Gc.self, Info.self, Hold.self, WatchShares.self]
+        subcommands: [Setup.self, Run.self, Up.self, Exec.self, Down.self, Ps.self, Ls.self, Pull.self, Commit.self, Mcp.self, Bench.self, Gc.self, Info.self, Hold.self, WatchShares.self]
     )
 }
 
@@ -188,6 +188,41 @@ struct Run: AsyncParsableCommand {
             if let c = r.committed { warn("committed \(c)") }
         }
         if r.exit != 0 { throw ExitCode(r.exit) }
+    }
+}
+
+/// One table of what is on disk: running `hako up` sandboxes and saved commits.
+struct Ls: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "List running sandboxes and saved commits")
+
+    func run() async throws {
+        try await cli {
+            func diskMiB(_ url: URL) -> UInt64 {
+                ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? UInt64 ?? 0) / 1_048_576
+            }
+            var rows = [["NAME", "STATUS", "IMAGE", "DISK", "CREATED"]]
+            for m in Holders.list() {
+                let disk = diskMiB(Env.containersDir.appending(path: m.id).appending(path: "rootfs.ext4"))
+                rows.append([m.name, "running", m.image, Self.size(disk), Self.date(m.started)])
+            }
+            for name in Env.commitNames() {
+                guard let m = try? Env.commitMeta(name) else { continue }
+                rows.append([name, "committed", m.image, Self.size(diskMiB(try Env.commitPath(name))), Self.date(m.created)])
+            }
+            let widths = rows[0].indices.map { i in rows.map { $0[i].count }.max() ?? 0 }
+            for r in rows {
+                print(zip(r, widths).map { $0.padding(toLength: $1, withPad: " ", startingAt: 0) }.joined(separator: "  ")
+                    .trimmingCharacters(in: .whitespaces))
+            }
+        }
+    }
+
+    static func size(_ mib: UInt64) -> String {
+        mib >= 1024 && mib % 1024 == 0 ? "\(mib / 1024) GiB" : mib >= 1024 ? String(format: "%.1f GiB", Double(mib) / 1024) : "\(mib) MiB"
+    }
+    static func date(_ d: Date) -> String {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f.string(from: d)
     }
 }
 
