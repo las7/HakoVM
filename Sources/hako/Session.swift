@@ -87,6 +87,8 @@ actor Session {
     private let runfs: URL
     private let vm: (any VirtualMachineInstance)?
     private let guards: [ShareGuard.Snapshot]
+    /// Just before the guest could first touch the shares. Links changed after this are the guest's.
+    private let sharesSince: Date
     private var seq = 0
     private var stopped = false
     /// Set when the VM had to be stopped at the hypervisor because the guest stopped answering.
@@ -95,9 +97,10 @@ actor Session {
     private(set) var running = 0
 
     private init(id: String, spec: SandboxSpec, bootMs: Int, imageRef: String, sizeInBytes: UInt64, mgr: ContainerManager,
-                 container: LinuxContainer, runfs: URL, vm: (any VirtualMachineInstance)?, guards: [ShareGuard.Snapshot], notes: [String]) {
+                 container: LinuxContainer, runfs: URL, vm: (any VirtualMachineInstance)?, guards: [ShareGuard.Snapshot], sharesSince: Date, notes: [String]) {
         self.id = id; self.spec = spec; self.bootMs = bootMs; self.imageRef = imageRef; self.sizeInBytes = sizeInBytes
-        self.mgr = mgr; self.container = container; self.runfs = runfs; self.vm = vm; self.guards = guards; self.notes = notes
+        self.mgr = mgr; self.container = container; self.runfs = runfs; self.vm = vm; self.guards = guards; self.sharesSince = sharesSince
+        self.notes = notes
     }
 
     /// Boots a VM for `spec` and returns once its guest agent accepts commands.
@@ -109,7 +112,9 @@ actor Session {
         let id = "\(idPrefix)-\(UUID().uuidString.prefix(8).lowercased())"
         let fm = FileManager.default
 
-        // Record protected paths before the guest can touch the shares.
+        // Record protected paths before the guest can touch the shares. The margin
+        // covers a clock step; a link made just before the run is still swept.
+        let sharesSince = Date().addingTimeInterval(-2)
         var guards: [ShareGuard.Snapshot] = []
         if spec.protect {
             for m in spec.mounts where !m.readOnly {
@@ -207,7 +212,7 @@ actor Session {
         let vm = try? await container.withVirtualMachineInstance { $0 }
         keepDir = true
         return Session(id: id, spec: spec, bootMs: Int(tBoot.ms), imageRef: ref, sizeInBytes: size, mgr: mgr,
-                       container: container, runfs: runfs, vm: vm, guards: guards, notes: notes)
+                       container: container, runfs: runfs, vm: vm, guards: guards, sharesSince: sharesSince, notes: notes)
     }
 
     static let systemdWait = 30.0
@@ -368,9 +373,7 @@ actor Session {
             if !r.finished { await hardStop() }
         }
         // The VM is gone; nothing in the guest can race the host from here on.
-        for m in spec.mounts where !m.readOnly {
-            report.quarantinedSymlinks += SymlinkQuarantine.sweep(shareRoot: m.host)
-        }
+        // Protected paths first: that work is bounded, the sweep of a big share is not.
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "")
         for (i, g) in guards.enumerated() {
             let keep = Env.quarantineDir.appending(path: "\(stamp)-\(id)").appending(path: "share\(i)").path
@@ -379,6 +382,9 @@ actor Session {
             report.restoredPaths += lines.map { "\(g.root)/\($0)" }
             report.kept = Env.quarantineDir.appending(path: "\(stamp)-\(id)").path
             try? "\(g.root)\n".write(toFile: keep + "/SHARE", atomically: true, encoding: .utf8)
+        }
+        for m in spec.mounts where !m.readOnly {
+            report.quarantinedSymlinks += SymlinkQuarantine.sweep(shareRoot: m.host, changedSince: sharesSince)
         }
 
         var failure: Error? = nil

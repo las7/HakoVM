@@ -37,6 +37,14 @@ public enum ShareGuard {
 
     private static let maxEntries = 5_000
     private static let maxFileBytes = 8 << 20
+    /// The most file content one read holds in memory: the whole snapshot, or one
+    /// protected path after the run.
+    private static let maxTotalBytes = 64 << 20
+
+    struct Budget {
+        var entries: Int
+        var bytes: Int = ShareGuard.maxTotalBytes
+    }
 
     public static func snapshot(root: String, extra: [String] = []) throws -> Snapshot {
         let root = HostPath.resolved(root)
@@ -55,7 +63,7 @@ public enum ShareGuard {
         for sub in submoduleDirs(root + "/.git/modules", rel: ".git/modules", depth: 0) {
             paths.insert(sub + "/config"); paths.insert(sub + "/hooks")
         }
-        var budget = maxEntries
+        var budget = Budget(entries: maxEntries)
         var entries: [String: Node] = [:]
         // A protected path may run through a link the user made (a dotfiles
         // manager linking `.claude`, shared hooks linked into `.git`). Record
@@ -99,20 +107,27 @@ public enum ShareGuard {
         return out
     }
 
-    static func read(_ path: String, _ budget: inout Int) throws -> Node {
+    static func read(_ path: String, _ budget: inout Budget) throws -> Node {
         var st = stat()
         guard lstat(path, &st) == 0 else { return .absent }
-        budget -= 1
-        guard budget > 0 else { throw HakoError("protected paths hold more than \(maxEntries) entries; pass --no-protect or protect less") }
+        budget.entries -= 1
+        guard budget.entries > 0 else { throw HakoError("protected paths hold more than \(maxEntries) entries; pass --no-protect or protect less") }
         switch st.st_mode & S_IFMT {
         case S_IFLNK:
             return .symlink((try? FileManager.default.destinationOfSymbolicLink(atPath: path)) ?? "")
         case S_IFREG:
             guard st.st_size <= maxFileBytes else { throw HakoError("protected file \(path) is larger than \(maxFileBytes >> 20) MiB; pass --no-protect") }
-            return .file((try? Data(contentsOf: URL(fileURLWithPath: path))) ?? Data(), mode: UInt16(st.st_mode & 0o7777))
+            budget.bytes -= Int(st.st_size)
+            guard budget.bytes >= 0 else { throw HakoError("protected paths hold more than \(maxTotalBytes >> 20) MiB; pass --no-protect or protect less") }
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return .other }
+            return .file(data, mode: UInt16(st.st_mode & 0o7777))
         case S_IFDIR:
+            // A directory whose owner cannot list it would read as empty. Open it
+            // up rather than miss what is inside; if that fails, it is not a match.
+            _ = openUp(path)
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: path) else { return .other }
             var children: [String: Node] = [:]
-            for name in (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? [] {
+            for name in names {
                 children[name] = try read(path + "/" + name, &budget)
             }
             return .dir(children)
@@ -134,8 +149,8 @@ public enum ShareGuard {
         for rel in snap.entries.keys.sorted() {
             guard let before = snap.entries[rel] else { continue }
             let path = snap.root + "/" + rel
-            var budget = maxEntries * 4
-            let after = (try? read(path, &budget)) ?? .other
+            var budget = Budget(entries: maxEntries * 4)
+            let after = (try? read(path, &budget)) ?? .other        // too big to judge is not a match
             if after == before { continue }
             var line: String
             if rel.hasPrefix(".git/"), rel.hasSuffix("/config"), let why = gitConfigVerdict(before: before, after: after) {
@@ -146,6 +161,10 @@ public enum ShareGuard {
             }
             if let keepIn { keep(after, at: rel, under: keepIn) }
             put(before, at: rel, root: snap.root)
+            var check = Budget(entries: maxEntries * 4)
+            if (try? read(path, &check)) != before {
+                line = "\(rel): COULD NOT BE PUT BACK (guest changed it: \(line.dropFirst(rel.count + 2))); check it before running git or tools here"
+            }
             report.append(line)
         }
         return report
@@ -205,22 +224,45 @@ public enum ShareGuard {
     /// Makes `root/rel` equal to `node`. Every parent is forced to be a real
     /// directory first, so a link the guest planted in the way is never followed.
     static func put(_ node: Node, at rel: String, root: String) {
-        let fm = FileManager.default
         var dir = root
         let parts = rel.split(separator: "/").map(String.init)
         for comp in parts.dropLast() {
             dir += "/" + comp
             var st = stat()
             if lstat(dir, &st) == 0 {
-                if (st.st_mode & S_IFMT) == S_IFDIR { continue }
-                try? fm.removeItem(atPath: dir)
+                if (st.st_mode & S_IFMT) == S_IFDIR { _ = openUp(dir); continue }
+                forceRemove(dir)
             }
             if case .absent = node { return }                     // nothing to put back under a missing parent
             guard mkdir(dir, 0o755) == 0 else { return }
         }
         let path = root + "/" + rel
-        try? fm.removeItem(atPath: path)                          // removes a link itself, never its target
+        forceRemove(path)
         write(node, to: path)
+    }
+
+    /// Gives a directory's owner full access when the guest took it away, and
+    /// returns the mode it had, or nil when nothing changed. Never follows a link.
+    static func openUp(_ path: String) -> mode_t? {
+        var st = stat()
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
+        let mode = st.st_mode & 0o7777
+        guard mode & S_IRWXU != S_IRWXU else { return nil }
+        return fchmodat(AT_FDCWD, path, mode | S_IRWXU, AT_SYMLINK_NOFOLLOW) == 0 ? mode : nil
+    }
+
+    /// Removes `path` and everything under it, whatever modes the guest left on
+    /// the directories. Removes a link itself, never its target.
+    static func forceRemove(_ path: String) {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return }
+        if (st.st_mode & S_IFMT) == S_IFDIR {
+            _ = openUp(path)
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? [] { forceRemove(path + "/" + name) }
+            rmdir(path)
+        } else {
+            unlink(path)
+        }
     }
 
     private static func write(_ node: Node, to path: String) {
@@ -252,11 +294,25 @@ public enum ShareGuard {
 public enum SymlinkQuarantine {
     /// Walks `shareRoot` without following links and deletes every link whose
     /// target, fully resolved, is not inside the share. Returns the deleted paths.
-    public static func sweep(shareRoot: String) -> [String] {
+    ///
+    /// With `changedSince`, a link whose inode last changed before that time is
+    /// left alone: it was there before the guest could touch the share (a
+    /// virtualenv's `python`, say), and nothing has changed it since. Creating,
+    /// renaming, retargeting or re-timestamping a link all update its change
+    /// time, which no program can set. This is trusted only on APFS and HFS+;
+    /// elsewhere every outward link is removed.
+    public static func sweep(shareRoot: String, changedSince: Date? = nil) -> [String] {
         let root = HostPath.resolved(shareRoot)
         var removed: [String] = []
+        var rootStat = stat()
+        let rootDev = lstat(root, &rootStat) == 0 ? rootStat.st_dev : -1
+        let since = changedSince.flatMap { trustsChangeTime(root) ? $0.timeIntervalSince1970 : nil }
         var stack = [root]
         while let dir = stack.popLast() {
+            // A directory the guest made unreadable or untraversable would hide what
+            // is inside; give its owner (the user) access back and leave it that way.
+            var ds = stat()
+            if lstat(dir, &ds) == 0, ds.st_mode & (S_IRUSR | S_IXUSR) != (S_IRUSR | S_IXUSR) { _ = ShareGuard.openUp(dir) }
             guard let d = opendir(dir) else { continue }
             defer { closedir(d) }
             while let ent = readdir(d) {
@@ -274,14 +330,27 @@ public enum SymlinkQuarantine {
                 if type == DT_DIR {
                     stack.append(path)
                 } else if type == DT_LNK {
+                    if let since {
+                        var st = stat()
+                        if lstat(path, &st) == 0, st.st_dev == rootDev,
+                           Double(st.st_ctimespec.tv_sec) + Double(st.st_ctimespec.tv_nsec) / 1e9 < since { continue }
+                    }
                     // A loop resolves to nil and is removed too: nothing useful can be read through it.
                     let target = HostPath.resolve(path)
                     if target == nil || !(target! == root || target!.hasPrefix(root + "/")) {
-                        if unlink(path) == 0 { removed.append(path) }
+                        // A link in a directory the guest made read-only needs write access to remove.
+                        if unlink(path) == 0 || (ShareGuard.openUp(dir) != nil && unlink(path) == 0) { removed.append(path) }
                     }
                 }
             }
         }
         return removed.sorted()
+    }
+
+    private static func trustsChangeTime(_ path: String) -> Bool {
+        var fs = statfs()
+        guard statfs(path, &fs) == 0 else { return false }
+        let name = withUnsafeBytes(of: &fs.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        return name == "apfs" || name == "hfs"
     }
 }

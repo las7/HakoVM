@@ -59,7 +59,12 @@ on my Mac":
    writes through one touches a file the guest never had access to. After each
    run hako removes every link in a writable share that leads outside it,
    including links to names that do not exist yet (a later write would create
-   them). Links that stay inside the share are kept.
+   them). Links that stay inside the share are kept, and so are outward links
+   that were there before the run and that nothing changed during it (a
+   virtualenv's `python`, for example). hako tells them apart by the inode
+   change time, which creating, renaming or retargeting a link updates and no
+   program can set; on file systems other than APFS and HFS+ every outward
+   link is removed.
 
 2. **Files host tools obey without being asked.** `git status` runs the program
    named by `core.fsmonitor` in `.git/config`; any git command runs
@@ -79,6 +84,9 @@ on my Mac":
    Whatever hako replaces is copied to `~/.hako/quarantine/<time>-<id>/` first
    (without execute bits), so nothing is lost if the change was yours, and you
    can read what the guest tried to plant. `hako gc --quarantine` clears it.
+   Directories the guest locked (no read or search permission) are opened up
+   for their owner first. A path hako cannot put back is reported as `COULD
+   NOT BE PUT BACK`; check it before running git or other tools there.
 
 Add paths with `--protect PATH` (relative to the share), for example files that
 steer agents (`CLAUDE.md`, `AGENTS.md`) or that your tools run (`.envrc`). Turn
