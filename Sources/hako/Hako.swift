@@ -13,7 +13,7 @@ struct Hako: AsyncParsableCommand {
         commandName: "hako",
         abstract: "microVM runtime for AI workloads on macOS",
         version: Env.version,
-        subcommands: [Setup.self, Run.self, Up.self, Exec.self, Down.self, Ps.self, Pull.self, Commit.self, Mcp.self, Bench.self, Gc.self, Info.self, Hold.self]
+        subcommands: [Setup.self, Run.self, Up.self, Exec.self, Down.self, Ps.self, Pull.self, Commit.self, Mcp.self, Bench.self, Gc.self, Info.self, Hold.self, WatchShares.self]
     )
 }
 
@@ -278,6 +278,8 @@ struct Gc: AsyncParsableCommand {
         try await cli {
             let fm = FileManager.default
             Env.reapStaleRuns()
+            let left = ShareRegistry.reap(dir: Env.sharesDir.path, quarantine: Env.quarantineDir.path, keepNotices: false)
+            for line in left.leftOver { print(line) }
             var removed: [String] = []
             func drop(_ url: URL) { if (try? fm.removeItem(at: url)) != nil { removed.append(url.path) } }
             for name in (try? fm.contentsOfDirectory(atPath: Env.commitsDir.path)) ?? [] where name.hasPrefix(".") && name.hasSuffix(".tmp") {

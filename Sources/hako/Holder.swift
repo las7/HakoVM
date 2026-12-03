@@ -225,7 +225,7 @@ struct Hold: AsyncParsableCommand {
             let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
             try enc.encode(meta).write(to: URL(fileURLWithPath: Holders.metaPath(name)), options: .atomic)
         } catch {
-            // The VM may have booted: stop it rather than leave it running unreachable.
+            // The VM may have booted: stop it rather than leave it running, and so its shares get their clean-up.
             if let started { _ = try? await started.stop(hurry: true) }
             ready.send(["error": String(describing: error)])
             throw ExitCode(125)
@@ -338,6 +338,7 @@ actor Holder {
                     if let k = r.kept { reply["kept"] = k }
                     if let c = r.committed { reply["committed"] = c }
                     if let e = r.commitError { reply["commitError"] = e }
+                    if !r.notes.isEmpty { reply["notes"] = r.notes }
                     out.send(reply)
                 case .failure(let e): out.send(["error": e.message])
                 }
@@ -420,6 +421,7 @@ struct Down: AsyncParsableCommand {
             if let k = reply["kept"] as? String { warn("what was found there is kept in \(k)") }
             for p in reply["quarantinedSymlinks"] as? [String] ?? [] { warn("removed symlink pointing outside the share: \(p)") }
             if let c = reply["committed"] as? String { warn("committed \(c)") }
+            for n in reply["notes"] as? [String] ?? [] { warn(n) }
             if let e = reply["commitError"] as? String { throw HakoError("the sandbox is destroyed, but the commit was not saved: \(e)") }
         }
     }

@@ -189,7 +189,72 @@ public enum GitConfig {
         }
     }
 
-    /// The keys a guest changed that it is not allowed to change, or nil when
+    /// Whether `key` may stay in a git directory the guest created or changed
+    /// somewhere in a share (a nested clone, a new submodule or worktree). The
+    /// harmless keys, plus what `git clone`, `git submodule` and `git worktree`
+    /// write; nothing that names a program, a transport helper or an option.
+    /// `core.worktree` is allowed only where `worktreeInside` accepts each value:
+    /// a work tree elsewhere would let a checkout there write the user's files.
+    public static func isSafeInNewRepository(key: String, values: [String], worktreeInside: (String) -> Bool = { _ in false }) -> Bool {
+        if key == "core.worktree" { return values.allSatisfy { !$0.isEmpty && worktreeInside($0) } }
+        if isHarmless(key: key, values: values) { return true }
+        let parts = key.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 2, let last = parts.last else { return false }
+        func plain(_ v: String, extra: String) -> Bool {
+            !v.isEmpty && !v.hasPrefix("-") && v.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || extra.contains($0)) }
+        }
+        func url(_ v: String) -> Bool {
+            // `<transport>::<address>` runs a helper (ext:: runs any command); a leading dash is an option.
+            !v.isEmpty && !v.hasPrefix("-") && !v.contains("::") && v.unicodeScalars.allSatisfy { $0.isASCII && $0.value > 0x20 && $0.value < 0x7F }
+        }
+        let bools = values.allSatisfy { ["true", "false"].contains($0.lowercased()) }
+        switch (parts[0], parts.count >= 3, last) {
+        case ("core", false, "sparsecheckout"), ("core", false, "sparsecheckoutcone"): return bools
+        case ("extensions", false, _): return values.allSatisfy { plain($0, extra: "-_.") }
+        case ("init", false, "defaultbranch"): return values.allSatisfy { plain($0, extra: "._-/") }
+        case ("remote", true, "url"), ("remote", true, "pushurl"), ("submodule", true, "url"): return values.allSatisfy(url)
+        case ("remote", true, "fetch"), ("remote", true, "push"): return values.allSatisfy { plain($0, extra: "+*:/._-^") }
+        case ("remote", true, "promisor"), ("submodule", true, "active"): return bools
+        case ("remote", true, "partialclonefilter"): return values.allSatisfy { plain($0, extra: ":._-+") }
+        default: return false
+        }
+    }
+
+    /// Writes `config` (as `parse` returns it) back as config text.
+    public static func render(_ config: [String: [String]]) -> String {
+        func quote(_ v: String) -> String {
+            var out = "\""
+            for c in v {
+                switch c {
+                case "\\": out += "\\\\"
+                case "\"": out += "\\\""
+                case "\n": out += "\\n"
+                case "\t": out += "\\t"
+                case "\u{08}": out += "\\b"
+                default: out.append(c)
+                }
+            }
+            return out + "\""
+        }
+        var sections: [String: [(String, String)]] = [:]
+        for (key, values) in config {
+            let parts = key.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count >= 2 else { continue }
+            let header: String
+            if parts.count == 2 {
+                header = "[\(parts[0])]"
+            } else {
+                let sub = parts[1..<(parts.count - 1)].joined(separator: ".")
+                header = "[\(parts[0]) \"\(sub.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\"]"
+            }
+            for v in values { sections[header, default: []].append((parts[parts.count - 1], v)) }
+        }
+        return sections.keys.sorted().map { h in
+            h + "\n" + sections[h]!.map { "\t\($0.0) = \(quote($0.1))\n" }.joined()
+        }.joined()
+    }
+
+
     /// either text cannot be parsed. Empty means the edit is acceptable.
     public static func blockedChanges(from before: String, to after: String) -> [String]? {
         blockedChanges(from: Array(before.utf8), to: Array(after.utf8))

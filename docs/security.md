@@ -88,9 +88,33 @@ on my Mac":
    for their owner first. A path hako cannot put back is reported as `COULD
    NOT BE PUT BACK`; check it before running git or other tools there.
 
+3. **Git directories deeper in the share.** git obeys the nearest git
+   directory, so a `.git` planted in a subdirectory, or a new submodule, works
+   like the project's own. After the run hako looks for git directories
+   anywhere in a writable share. In one the guest created or changed, the
+   config keeps only what `git clone`, `git submodule` and `git worktree`
+   write (remotes without transport helpers, branches, a work tree inside the
+   share) and the hooks written during the run are removed. Both are copied to
+   the quarantine first.
+
 Add paths with `--protect PATH` (relative to the share), for example files that
 steer agents (`CLAUDE.md`, `AGENTS.md`) or that your tools run (`.envrc`). Turn
 the guard off with `--no-protect`.
+
+**Several sandboxes on one share.** The first sandbox to share a directory
+records its protected paths. The clean-up runs when the last sandbox that uses
+the directory, or one inside or around it, has stopped; until then `hako down`
+says it waits. A later sandbox never records what an earlier guest wrote as
+yours.
+
+**If hako is killed** (or crashes) the clean-up still runs: each hako that
+shares a writable directory starts a small watcher process, which does it
+seconds after hako exits. `hako gc` does it too, and the next run prints what
+was put back. The record of who uses which share is in `~/.hako/run/shares/`.
+
+The MCP server refuses a requested mount that lies inside a directory another
+running sandbox shares writable: that guest could replace a parent directory
+with a link between the server's check and the VM opening the path.
 
 The guard has limits. Read them before relying on it:
 
@@ -99,8 +123,9 @@ The guard has limits. Read them before relying on it:
   polls `git status` every few seconds is such a tool. For a persistent
   sandbox (`hako up`, MCP `sandbox_start`) "during the run" means until
   `hako down`. If that matters, share the project `:ro`.
-- **It covers each share's top level.** A repository nested deeper in the
-  share is not covered unless you add it with `--protect sub/.git/config`.
+- **Deeper in the share, only git is covered.** Settings files of other tools
+  in subdirectories (`sub/.claude/settings.json`, `sub/.vscode/tasks.json`)
+  are not, unless you add them with `--protect`.
 - **It does not judge your code.** A guest can edit `Makefile`,
   `package.json` or a test file, and you may run them later. That is what a
   writable share is. Review what an agent changed before you run it; `git diff`
@@ -113,8 +138,8 @@ would get your SSH keys and shell startup files.
 ## What was tested
 
 Run on an M4, macOS 27.3, Containerization 0.58.0. `scripts/redteam.sh` repeats
-the scripted checks and exits non-zero on any failure (`make redteam`); 15 of 15
-pass on 0.4.0, and 6 of them fail on 0.3.0.
+the scripted checks and exits non-zero on any failure (`make redteam`); all pass
+on the current `main`, 2 of them (G13, H6) fail on 0.4.0, and 6 fail on 0.3.0.
 
 ### Found in 0.3.0 and fixed in 0.4.0
 
@@ -141,6 +166,22 @@ upstream fixes including [GHSA-4587-w9mm-xxvh](https://github.com/apple/containe
 and [GHSA-vgrw-36j7-r93w](https://github.com/apple/containerization/security/advisories/GHSA-vgrw-36j7-r93w)
 (image digests were not verified on pull).
 
+### Found in 0.4.0 and fixed after it
+
+Each was reproduced against 0.4.0 in a VM before it was fixed.
+
+| # | What an attacker in the guest (or a model driving the MCP server) could do | Fix |
+|---|---|---|
+| A1 | **Run code on the Mac through `.git/config` despite the guard.** A section header that git reads differently from hako's parser (for example a NUL inside a quoted subsection) let `core.fsmonitor` through. | The parser follows git's grammar byte for byte and is tested against git itself on generated configs. |
+| A2 | **Keep a planted hook** by removing read and search permission from `.git/hooks` (`chmod 0311`): the guard could not list it. | Locked directories are opened up for their owner; a path that cannot be put back is reported. |
+| A3 | **Run code through a git directory deeper in the share** (`sub/.git` with `core.fsmonitor`). | Point 3 of the share guard above. |
+| A4 | **Get a hook put back by hako.** With two sandboxes on one share, the second recorded the first guest's hook as yours and restored it when it stopped. | One record per share, kept until the last sandbox using it stops. |
+| A5 | **Keep everything planted** by having hako killed (a tool timeout, `kill -9`): no clean-up ran. | The watcher process, `hako gc`, and the next run. |
+| A6 | Keep what an init or the systemd probe planted when the sandbox then failed to start. | A failed start stops the VM within a bound and cleans up. |
+| A7 | **Mount a host directory outside the MCP server's allowed root.** A guest retargeting a link inside its writable share could change what a requested path meant between the server's check and the VM opening it; 1 of 20 attempts mounted the outside directory. | The checked path is the one opened, and mounts inside a share another running sandbox writes to are refused. |
+| A8 | Boot more VMs than `--max-sandboxes` by calling `sandbox_start` in parallel (the extras were stopped only after booting). | Starts in flight count against the limit. |
+| A9 | Leave a VM running that `hako down` cannot reach: two `hako up NAME` at once both started. | Each holder keeps a lock on its name for its whole life. |
+
 ### Held in both versions
 
 | # | Attempt | Result |
@@ -153,7 +194,7 @@ and [GHSA-vgrw-36j7-r93w](https://github.com/apple/containerization/security/adv
 | G7 | Allocate 2 GB in a 256 MiB guest | Fails inside the guest. Host unaffected. |
 | H1 | `--commit ../../../tmp/evil` | Names are one path segment of `[A-Za-z0-9._-]`. |
 | H2 | Hostile command text through the Claude Code hook (quotes, `$( )`, backticks, newlines) | Passed to the guest verbatim; nothing is evaluated on the host. |
-| H3 | `kill -9` hako mid-run | The VM dies with the process; the run directory is reaped by the next invocation. |
+| H3 | `kill -9` hako mid-run | The VM dies with the process; the run directory is reaped by the next invocation. Since 0.4.0 the share clean-up also runs (H6). |
 
 The guest's environment contains nothing from the host's: no variables are
 forwarded unless you pass `--env`.

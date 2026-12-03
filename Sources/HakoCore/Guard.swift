@@ -15,7 +15,7 @@ import Foundation
 /// during the run sees what the guest wrote. Share the directory read-only
 /// when that matters.
 public enum ShareGuard {
-    public indirect enum Node: Equatable, Sendable {
+    public indirect enum Node: Equatable, Sendable, Codable {
         case absent
         case file(Data, mode: UInt16)
         case symlink(String)
@@ -23,7 +23,7 @@ public enum ShareGuard {
         case other
     }
 
-    public struct Snapshot: Sendable {
+    public struct Snapshot: Sendable, Codable {
         public let root: String
         public let entries: [String: Node]
     }
@@ -172,7 +172,7 @@ public enum ShareGuard {
 
     /// Copies `node` to `dir/rel` in an inert form: no execute bits, and links
     /// stored as a text file naming their target.
-    private static func keep(_ node: Node, at rel: String, under dir: String) {
+    static func keep(_ node: Node, at rel: String, under dir: String) {
         let dest = dir + "/" + rel
         try? FileManager.default.createDirectory(atPath: (dest as NSString).deletingLastPathComponent, withIntermediateDirectories: true,
                                                  attributes: [.posixPermissions: 0o700])
@@ -301,11 +301,48 @@ public enum SymlinkQuarantine {
     /// time, which no program can set. This is trusted only on APFS and HFS+;
     /// elsewhere every outward link is removed.
     public static func sweep(shareRoot: String, changedSince: Date? = nil) -> [String] {
+        ShareSweep.run(root: shareRoot, changedSince: changedSince).links
+    }
+}
+
+/// The walk of a writable share after the VM has stopped: outward links (see
+/// `SymlinkQuarantine`) and, with `gitControl`, git directories the guest made
+/// or changed anywhere in the share.
+///
+/// git obeys the nearest git directory: a `.git` planted in any subdirectory, a
+/// new submodule under `.git/modules`, or a worktree's own config is read by the
+/// next git command run there, and its hooks run. In every directory that looks
+/// like a git directory and that the share guard does not already cover, a
+/// `config` or `config.worktree` changed during the run keeps only the keys
+/// `GitConfig.isSafeInNewRepository` allows, and hooks written during the run
+/// are removed. What is replaced is copied to `keepIn` first.
+public enum ShareSweep {
+    public struct GitControl: Sendable {
+        /// Paths the share guard already covers; they and everything under them are skipped.
+        public var skip: Set<String>
+        public var keepIn: String
+        public init(skip: Set<String>, keepIn: String) { self.skip = skip; self.keepIn = keepIn }
+        func covers(_ path: String) -> Bool { skip.contains(path) || skip.contains { path.hasPrefix($0 + "/") } }
+    }
+
+    public struct Result: Sendable {
+        public var links: [String] = []
+        public var gitControl: [String] = []
+    }
+
+    public static func run(root shareRoot: String, changedSince: Date? = nil, gitControl: GitControl? = nil) -> Result {
         let root = HostPath.resolved(shareRoot)
-        var removed: [String] = []
+        var result = Result()
         var rootStat = stat()
         let rootDev = lstat(root, &rootStat) == 0 ? rootStat.st_dev : -1
         let since = changedSince.flatMap { trustsChangeTime(root) ? $0.timeIntervalSince1970 : nil }
+        /// Whether the guest may have made or changed `path`. When unsure, yes.
+        func changed(_ path: String) -> Bool {
+            guard let since else { return true }
+            var st = stat()
+            guard lstat(path, &st) == 0, st.st_dev == rootDev else { return true }
+            return Double(st.st_ctimespec.tv_sec) + Double(st.st_ctimespec.tv_nsec) / 1e9 >= since
+        }
         var stack = [root]
         while let dir = stack.popLast() {
             // A directory the guest made unreadable or untraversable would hide what
@@ -313,37 +350,107 @@ public enum SymlinkQuarantine {
             var ds = stat()
             if lstat(dir, &ds) == 0, ds.st_mode & (S_IRUSR | S_IXUSR) != (S_IRUSR | S_IXUSR) { _ = ShareGuard.openUp(dir) }
             guard let d = opendir(dir) else { continue }
-            defer { closedir(d) }
+            var entries: [(name: String, type: Int32)] = []
             while let ent = readdir(d) {
                 let name = withUnsafePointer(to: &ent.pointee.d_name) {
                     $0.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) { String(cString: $0) }
                 }
                 if name == "." || name == ".." { continue }
                 var type = Int32(ent.pointee.d_type)
-                let path = dir + "/" + name
                 if type == DT_UNKNOWN {
                     var st = stat()
-                    guard lstat(path, &st) == 0 else { continue }
+                    guard lstat(dir + "/" + name, &st) == 0 else { continue }
                     type = (st.st_mode & S_IFMT) == S_IFDIR ? DT_DIR : ((st.st_mode & S_IFMT) == S_IFLNK ? DT_LNK : DT_REG)
                 }
+                entries.append((name, type))
+            }
+            closedir(d)
+            for (name, type) in entries {
+                let path = dir + "/" + name
                 if type == DT_DIR {
                     stack.append(path)
-                } else if type == DT_LNK {
-                    if let since {
-                        var st = stat()
-                        if lstat(path, &st) == 0, st.st_dev == rootDev,
-                           Double(st.st_ctimespec.tv_sec) + Double(st.st_ctimespec.tv_nsec) / 1e9 < since { continue }
-                    }
+                } else if type == DT_LNK, changed(path) {
                     // A loop resolves to nil and is removed too: nothing useful can be read through it.
                     let target = HostPath.resolve(path)
                     if target == nil || !(target! == root || target!.hasPrefix(root + "/")) {
                         // A link in a directory the guest made read-only needs write access to remove.
-                        if unlink(path) == 0 || (ShareGuard.openUp(dir) != nil && unlink(path) == 0) { removed.append(path) }
+                        if unlink(path) == 0 || (ShareGuard.openUp(dir) != nil && unlink(path) == 0) { result.links.append(path) }
+                    }
+                }
+            }
+            if let gc = gitControl {
+                let names = Set(entries.map(\.name))
+                if !names.isDisjoint(with: ["HEAD", "objects", "refs", "commondir"]) {
+                    result.gitControl += checkGitDirectory(dir, names: names, root: root, gc, changed: changed)
+                }
+            }
+        }
+        result.links.sort()
+        return result
+    }
+
+    private static func checkGitDirectory(_ dir: String, names: Set<String>, root: String, _ gc: GitControl,
+                                          changed: (String) -> Bool) -> [String] {
+        var out: [String] = []
+        func rel(_ path: String) -> String { String(path.dropFirst(root.count + 1)) }
+        func keepAndRemove(_ path: String) {
+            var budget = ShareGuard.Budget(entries: 5_000)
+            if let node = try? ShareGuard.read(path, &budget) { ShareGuard.keep(node, at: rel(path), under: gc.keepIn) }
+            ShareGuard.forceRemove(path)
+        }
+        for name in ["config", "config.worktree"] where names.contains(name) {
+            let path = dir + "/" + name
+            guard !gc.covers(path), changed(path) else { continue }
+            var st = stat()
+            guard lstat(path, &st) == 0 else { continue }
+            switch st.st_mode & S_IFMT {
+            case S_IFLNK:
+                keepAndRemove(path)
+                out.append("\(path): removed (a link in place of a git config)")
+            case S_IFREG:
+                let data = st.st_size <= 1 << 20 ? FileManager.default.contents(atPath: path) : nil
+                let parsed = data.flatMap { GitConfig.parse(bytes: [UInt8]($0)) }
+                // git resolves a relative work tree against the git directory.
+                func inside(_ v: String) -> Bool {
+                    guard let p = HostPath.resolve(v.hasPrefix("/") ? v : dir + "/" + v) else { return false }
+                    return p == root || p.hasPrefix(root + "/")
+                }
+                let safe = { (e: (key: String, value: [String])) in GitConfig.isSafeInNewRepository(key: e.key, values: e.value, worktreeInside: inside) }
+                let blocked = parsed.map { c in c.filter { !safe($0) }.keys.sorted() }
+                if let blocked, blocked.isEmpty { continue }
+                let kept = parsed.map { c in c.filter(safe) } ?? [:]
+                keepAndRemove(path)
+                FileManager.default.createFile(atPath: path, contents: Data(GitConfig.render(kept).utf8), attributes: [.posixPermissions: 0o644])
+                if let blocked {
+                    out.append("\(path): removed git settings that can run programs (\(blocked.joined(separator: ", ")))")
+                } else {
+                    out.append("\(path): emptied (git may read it differently than hako does)")
+                }
+            default:
+                continue
+            }
+        }
+        let hooks = dir + "/hooks"
+        if names.contains("hooks"), !gc.covers(hooks) {
+            var st = stat()
+            if lstat(hooks, &st) == 0 {
+                if (st.st_mode & S_IFMT) == S_IFLNK {
+                    if changed(hooks) {
+                        keepAndRemove(hooks)
+                        out.append("\(hooks): removed (a link in place of a hooks directory)")
+                    }
+                } else if (st.st_mode & S_IFMT) == S_IFDIR {
+                    _ = ShareGuard.openUp(hooks)
+                    for n in ((try? FileManager.default.contentsOfDirectory(atPath: hooks)) ?? []).sorted() where !n.hasSuffix(".sample") {
+                        let f = hooks + "/" + n
+                        guard changed(f) else { continue }
+                        keepAndRemove(f)
+                        out.append("\(f): removed (a git hook written during the run)")
                     }
                 }
             }
         }
-        return removed.sorted()
+        return out
     }
 
     private static func trustsChangeTime(_ path: String) -> Bool {

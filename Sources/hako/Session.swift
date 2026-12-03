@@ -9,6 +9,9 @@ import Logging
 
 /// Everything that defines one sandbox VM.
 struct SandboxSpec: Sendable, Codable {
+    /// Host paths an MCP client chose to share. Refused when inside a share a
+    /// running sandbox writes to, where its guest could swap them for links.
+    var verifyMounts: [String]? = nil
     var image: String = Env.defaultImage
     var from: String? = nil
     var cpus: Int = 2
@@ -70,6 +73,8 @@ struct StopReport: Sendable {
     var committed: String? = nil
     /// Why the requested commit was not saved. The rest of the report still holds.
     var commitError: String? = nil
+    /// Share clean-up that waits for another sandbox, or that was done for a hako that died.
+    var notes: [String] = []
 }
 
 /// One running microVM. Boot it once, run any number of commands in it, stop it.
@@ -88,9 +93,8 @@ actor Session {
     private let container: LinuxContainer
     private let runfs: URL
     private let vm: (any VirtualMachineInstance)?
-    private let guards: [ShareGuard.Snapshot]
-    /// Just before the guest could first touch the shares. Links changed after this are the guest's.
-    private let sharesSince: Date
+    /// Whether this session registered writable shares with `ShareRegistry`.
+    private let joinedShares: Bool
     private var seq = 0
     private var stopped = false
     /// Set when the VM had to be stopped at the hypervisor because the guest stopped answering.
@@ -99,9 +103,9 @@ actor Session {
     private(set) var running = 0
 
     private init(id: String, spec: SandboxSpec, bootMs: Int, imageRef: String, sizeInBytes: UInt64, mgr: ContainerManager,
-                 container: LinuxContainer, runfs: URL, vm: (any VirtualMachineInstance)?, guards: [ShareGuard.Snapshot], sharesSince: Date, notes: [String]) {
+                 container: LinuxContainer, runfs: URL, vm: (any VirtualMachineInstance)?, joinedShares: Bool, notes: [String]) {
         self.id = id; self.spec = spec; self.bootMs = bootMs; self.imageRef = imageRef; self.sizeInBytes = sizeInBytes
-        self.mgr = mgr; self.container = container; self.runfs = runfs; self.vm = vm; self.guards = guards; self.sharesSince = sharesSince
+        self.mgr = mgr; self.container = container; self.runfs = runfs; self.vm = vm; self.joinedShares = joinedShares
         self.notes = notes
     }
 
@@ -113,16 +117,6 @@ actor Session {
         var mgr = try await Env.manager(logger: log, extraKernelArgs: spec.kernelArgs, network: spec.network, kernelOverride: spec.kernel)
         let id = "\(idPrefix)-\(UUID().uuidString.prefix(8).lowercased())"
         let fm = FileManager.default
-
-        // Record protected paths before the guest can touch the shares. The margin
-        // covers a clock step; a link made just before the run is still swept.
-        let sharesSince = Date().addingTimeInterval(-2)
-        var guards: [ShareGuard.Snapshot] = []
-        if spec.protect {
-            for m in spec.mounts where !m.readOnly {
-                guards.append(try ShareGuard.snapshot(root: m.host, extra: spec.extraProtected))
-            }
-        }
 
         trace("resolve image")
         let ref: String, size: UInt64
@@ -149,72 +143,107 @@ actor Session {
         }
         trace("rootfs cloned")
 
-        let rootfs = Containerization.Mount.block(format: "ext4", source: runfs.path, destination: "/", options: [])
-        // The VM gets the requested memory plus room for the guest kernel and agent.
-        let overhead: UInt64 = spec.lean ? 32 : 128
-        let vmRes = VMResources(cpus: spec.cpus, memoryInBytes: (spec.memoryMiB + overhead) * 1_048_576)
-        let container = try await mgr.create(id, image: img, rootfs: rootfs, networking: spec.network, vm: vmRes) { cfg in
-            cfg.cpus = spec.cpus
-            cfg.memoryInBytes = spec.memoryMiB * 1_048_576
-            cfg.process.arguments = spec.systemd ? ["/sbin/init"] : ["/bin/sh", "-c", "exec sleep infinity"]
-            if spec.lean {
-                cfg.mounts = [
-                    .any(type: "proc", source: "proc", destination: "/proc"),
-                    .any(type: "devtmpfs", source: "none", destination: "/dev", options: ["nosuid", "mode=755"]),
-                    .any(type: "devpts", source: "devpts", destination: "/dev/pts", options: ["nosuid", "noexec", "newinstance", "gid=5", "mode=0620", "ptmxmode=0666"]),
-                    .any(type: "tmpfs", source: "tmpfs", destination: "/dev/shm", options: ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]),
-                ]
-                cfg.maskedPaths = []
-                cfg.readonlyPaths = []
-            }
-            if spec.systemd {
-                cfg.process.environmentVariables.append("container=hako")
-                cfg.mounts.append(.any(type: "tmpfs", source: "tmpfs", destination: "/run", options: ["nosuid", "nodev", "mode=755"]))
-                cfg.mounts.append(.any(type: "tmpfs", source: "tmpfs", destination: "/run/lock", options: ["nosuid", "nodev", "noexec", "mode=1777"]))
-                cfg.mounts.append(.any(type: "tmpfs", source: "tmpfs", destination: "/tmp", options: ["nosuid", "nodev", "mode=1777"]))
-            }
-            if spec.allCapabilities {
-                cfg.process.capabilities = .allCapabilities
-                cfg.maskedPaths = []
-                cfg.readonlyPaths = []
-            }
-            for m in spec.mounts {
-                // "ro" is enforced by Virtualization.framework on the host side of the share.
-                cfg.mounts.append(.share(source: m.host, destination: m.guest, options: m.readOnly ? ["ro"] : []))
-            }
+        // Register the writable shares before the guest can touch them: the first
+        // session on a share records its protected paths, and the clean-up runs when
+        // the last one leaves (see ShareRegistry).
+        var notes: [String] = []
+        let shares = spec.mounts.filter { !$0.readOnly }.map { ShareRegistry.Share(root: $0.host, protect: spec.protect, extra: spec.extraProtected) }
+        let joined = !shares.isEmpty || !(spec.verifyMounts ?? []).isEmpty
+        if joined {
+            let r = try ShareRegistry.join(dir: Env.sharesDir.path, session: id, shares: shares,
+                                           outsideLiveShares: spec.verifyMounts ?? [], quarantine: Env.quarantineDir.path)
+            notes += r.leftOver + r.notes
+            ShareWatcher.ensureStarted()
         }
-
-        let tBoot = Clock()
+        var created: LinuxContainer? = nil
         do {
-            trace("create")
-            try await container.create()
-            trace("start")
-            try await container.start()
+            let rootfs = Containerization.Mount.block(format: "ext4", source: runfs.path, destination: "/", options: [])
+            // The VM gets the requested memory plus room for the guest kernel and agent.
+            let overhead: UInt64 = spec.lean ? 32 : 128
+            let vmRes = VMResources(cpus: spec.cpus, memoryInBytes: (spec.memoryMiB + overhead) * 1_048_576)
+            let container = try await mgr.create(id, image: img, rootfs: rootfs, networking: spec.network, vm: vmRes) { cfg in
+                cfg.cpus = spec.cpus
+                cfg.memoryInBytes = spec.memoryMiB * 1_048_576
+                cfg.process.arguments = spec.systemd ? ["/sbin/init"] : ["/bin/sh", "-c", "exec sleep infinity"]
+                if spec.lean {
+                    cfg.mounts = [
+                        .any(type: "proc", source: "proc", destination: "/proc"),
+                        .any(type: "devtmpfs", source: "none", destination: "/dev", options: ["nosuid", "mode=755"]),
+                        .any(type: "devpts", source: "devpts", destination: "/dev/pts", options: ["nosuid", "noexec", "newinstance", "gid=5", "mode=0620", "ptmxmode=0666"]),
+                        .any(type: "tmpfs", source: "tmpfs", destination: "/dev/shm", options: ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]),
+                    ]
+                    cfg.maskedPaths = []
+                    cfg.readonlyPaths = []
+                }
+                if spec.systemd {
+                    cfg.process.environmentVariables.append("container=hako")
+                    cfg.mounts.append(.any(type: "tmpfs", source: "tmpfs", destination: "/run", options: ["nosuid", "nodev", "mode=755"]))
+                    cfg.mounts.append(.any(type: "tmpfs", source: "tmpfs", destination: "/run/lock", options: ["nosuid", "nodev", "noexec", "mode=1777"]))
+                    cfg.mounts.append(.any(type: "tmpfs", source: "tmpfs", destination: "/tmp", options: ["nosuid", "nodev", "mode=1777"]))
+                }
+                if spec.allCapabilities {
+                    cfg.process.capabilities = .allCapabilities
+                    cfg.maskedPaths = []
+                    cfg.readonlyPaths = []
+                }
+                for m in spec.mounts {
+                    // "ro" is enforced by Virtualization.framework on the host side of the share.
+                    // The resolved path: what was checked is what Virtualization.framework opens.
+                    cfg.mounts.append(.share(source: HostPath.resolved(m.host), destination: m.guest, options: m.readOnly ? ["ro"] : []))
+                }
+            }
+
+            created = container
+            let tBoot = Clock()
+            do {
+                trace("create")
+                try await container.create()
+                trace("start")
+                try await container.start()
+            } catch {
+                if spec.systemd { throw HakoError("--systemd: could not start /sbin/init (\(error)). The image must contain systemd.") }
+                throw error
+            }
+            trace("booted")
+            if spec.systemd {
+                switch await Self.waitForSystemd(container) {
+                case .ready(let state):
+                    if state != "running" { notes.append("systemd is up but reports \(state); `systemctl --failed` lists the units that did not start") }
+                case .noSystemctl:
+                    throw HakoError("--systemd: the image has no systemctl; install systemd and systemd-sysv in it first")
+                case .notReady(let why):
+                    notes.append("systemd did not finish booting within \(Int(Self.systemdWait)) s (\(why)); running the command anyway")
+                }
+            }
+            // The shares are open now. A sandbox that started meanwhile with one of the
+            // checked paths inside its writable share could have swapped it before the open.
+            if let paths = spec.verifyMounts, !paths.isEmpty {
+                try ShareRegistry.verify(dir: Env.sharesDir.path, session: id, outsideLiveShares: paths)
+            }
+            // Hypervisor-level handle for a hard stop when the guest agent is unresponsive.
+            let vm = try? await container.withVirtualMachineInstance { $0 }
+            keepDir = true
+            return Session(id: id, spec: spec, bootMs: Int(tBoot.ms), imageRef: ref, sizeInBytes: size, mgr: mgr,
+                           container: container, runfs: runfs, vm: vm, joinedShares: joined, notes: notes)
         } catch {
-            try? await container.stop()
+            // Guest code may already have run (an init, the systemd probe): stop the VM
+            // within a bound, then leave the shares so their clean-up runs.
+            var stopped = true
+            if let c = created {
+                let r: Bounded<Void> = await shielded(10) { try await c.stop() }
+                if r.value == nil, let vm = try? await c.withVirtualMachineInstance({ $0 }) {
+                    stopped = await shielded(5) { try await vm.stop() }.finished
+                }
+            }
             try? mgr.delete(id)
-            if spec.systemd { throw HakoError("--systemd: could not start /sbin/init (\(error)). The image must contain systemd.") }
+            if joined && stopped {
+                let r = ShareRegistry.leave(dir: Env.sharesDir.path, session: id, quarantine: Env.quarantineDir.path)
+                for p in r.restoredPaths + r.gitControl { warn("protected path put back: \(p)") }
+                for p in r.quarantinedSymlinks { warn("removed symlink pointing outside the share: \(p)") }
+                for n in r.leftOver { warn(n) }
+            }
             throw error
         }
-        trace("booted")
-        var notes: [String] = []
-        if spec.systemd {
-            switch await Self.waitForSystemd(container) {
-            case .ready(let state):
-                if state != "running" { notes.append("systemd is up but reports \(state); `systemctl --failed` lists the units that did not start") }
-            case .noSystemctl:
-                try? await container.stop()
-                try? mgr.delete(id)
-                throw HakoError("--systemd: the image has no systemctl; install systemd and systemd-sysv in it first")
-            case .notReady(let why):
-                notes.append("systemd did not finish booting within \(Int(Self.systemdWait)) s (\(why)); running the command anyway")
-            }
-        }
-        // Hypervisor-level handle for a hard stop when the guest agent is unresponsive.
-        let vm = try? await container.withVirtualMachineInstance { $0 }
-        keepDir = true
-        return Session(id: id, spec: spec, bootMs: Int(tBoot.ms), imageRef: ref, sizeInBytes: size, mgr: mgr,
-                       container: container, runfs: runfs, vm: vm, guards: guards, sharesSince: sharesSince, notes: notes)
     }
 
     static let systemdWait = 30.0
@@ -250,11 +279,15 @@ actor Session {
     /// How long the sandbox has had no command running, or nil while one runs.
     func idleTime() -> Duration? { running > 0 ? nil : ContinuousClock.now - lastUsed }
 
+    /// Set when a hard stop could not confirm the VM is gone.
+    private var vmStopFailed = false
+
     private func hardStop() async {
         trace("hard stop: vm.stop()")
         let vm = self.vm
         let r: Bounded<Void> = await shielded(5) { try await vm?.stop() }
         dead = true
+        if !(r.finished && vm != nil) { vmStopFailed = true }
         trace("hard stop done: \(r.finished)")
     }
 
@@ -377,21 +410,21 @@ actor Session {
             let container = self.container
             let r: Bounded<Void> = await shielded(hurry ? 3 : 10) { try await container.stop() }
             trace("container.stop finished=\(r.finished)")
-            if !r.finished { await hardStop() }
+            // A stop that failed may have left the VM running.
+            if r.value == nil { await hardStop() }
         }
-        // The VM is gone; nothing in the guest can race the host from here on.
-        // Protected paths first: that work is bounded, the sweep of a big share is not.
-        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "")
-        for (i, g) in guards.enumerated() {
-            let keep = Env.quarantineDir.appending(path: "\(stamp)-\(id)").appending(path: "share\(i)").path
-            let lines = ShareGuard.restore(g, keepIn: keep)
-            guard !lines.isEmpty else { continue }
-            report.restoredPaths += lines.map { "\(g.root)/\($0)" }
-            report.kept = Env.quarantineDir.appending(path: "\(stamp)-\(id)").path
-            try? "\(g.root)\n".write(toFile: keep + "/SHARE", atomically: true, encoding: .utf8)
-        }
-        for m in spec.mounts where !m.readOnly {
-            report.quarantinedSymlinks += SymlinkQuarantine.sweep(shareRoot: m.host, changedSince: sharesSince)
+        let vmGone = !vmStopFailed
+        // Clean up the shares once the VM is gone and no other sandbox uses them. If
+        // the VM could not be confirmed stopped, the clean-up waits for this process
+        // to exit (the share watcher does it then).
+        if joinedShares && vmGone {
+            let r = ShareRegistry.leave(dir: Env.sharesDir.path, session: id, quarantine: Env.quarantineDir.path)
+            report.restoredPaths = r.restoredPaths + r.gitControl
+            report.quarantinedSymlinks = r.quarantinedSymlinks
+            report.kept = r.kept
+            report.notes = r.deferred.map { "the clean-up of \($0) waits for another sandbox that still uses it" } + r.leftOver
+        } else if joinedShares {
+            report.notes = ["the VM did not confirm it stopped; its shares are cleaned up after this hako process exits"]
         }
 
         if let name = commit {

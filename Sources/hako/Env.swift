@@ -26,6 +26,8 @@ enum Env {
     static let runDir = root.appending(path: "run")
     /// Copies of what the share guard replaced, one directory per run.
     static let quarantineDir = root.appending(path: "quarantine")
+    /// Which writable shares running sandboxes use, and what to put back after them.
+    static let sharesDir = runDir.appending(path: "shares")
 
     /// Prebuilt guest init published by Apple for this framework version.
     static let initImage = "ghcr.io/apple/containerization/vminit:0.58.0"
