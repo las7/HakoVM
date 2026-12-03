@@ -45,6 +45,9 @@ details (A1-A9).
 - `hako run --help` prints help; a commit that fails is reported instead of
   failing the whole stop; `--commit` without overwrite cannot replace a commit
   saved meanwhile; the Python client's `stop()` can be retried (#21).
+- `hako down --commit` and MCP `sandbox_stop` with a commit no longer save the
+  disk of a sandbox that was stopped at the hypervisor; the guest never
+  unmounted it.
 
 ## 0.4.0
 

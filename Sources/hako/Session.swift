@@ -287,9 +287,10 @@ actor Session {
 
     private func hardStop() async {
         trace("hard stop: vm.stop()")
+        // Set before the await: the actor is reentrant, and nothing may start on a VM being stopped.
+        dead = true
         let vm = self.vm
         let r: Bounded<Void> = await shielded(5) { try await vm?.stop() }
-        dead = true
         if !(r.finished && vm != nil) { vmStopFailed = true }
         trace("hard stop done: \(r.finished)")
     }
@@ -431,7 +432,10 @@ actor Session {
             report.notes = ["the VM did not confirm it stopped; its shares are cleaned up after this hako process exits"]
         }
 
-        if let name = commit {
+        if let name = commit, dead {
+            // Stopped at the hypervisor: the guest never unmounted the disk.
+            report.commitError = "the sandbox stopped answering; not committing \(name)"
+        } else if let name = commit {
             do {
                 try Env.saveCommit(name, rootfs: runfs, image: imageRef, sizeInBytes: sizeInBytes, overwrite: overwrite)
                 report.committed = name
