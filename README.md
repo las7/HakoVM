@@ -147,7 +147,7 @@ hako info                                   # versions, paths, cached images, co
 
 hako run [opts] -- <cmd...>                 # fresh VM, one command, destroy
 hako up [NAME] [opts]                       # boot a VM that stays up
-hako exec NAME [--cwd D] [--env K=V] [--timeout S] [-i] -- <cmd...>
+hako exec NAME [--cwd D] [--env K=V] [--timeout S] [-i | -t] -- <cmd...>
 hako ps | hako down NAME [--commit C]       # list, destroy (optionally saving the disk)
 
 # VM options (run, up)
@@ -166,7 +166,7 @@ hako ps | hako down NAME [--commit C]       # list, destroy (optionally saving t
   --timeout 60                              # kill at 60 s, exit 124
   --json                                    # one JSON object: stdout, stderr, exit, timings
   -i                                        # forward stdin to the command
-  -t                                        # attach this terminal: interactive shell
+  -t                                        # attach this terminal; any exit but a timeout commits
   --max-output BYTES                        # cap on captured stdout and stderr (default 8 MiB)
 
 hako commit ls | save SANDBOX NAME | rm NAME

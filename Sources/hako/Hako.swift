@@ -132,7 +132,7 @@ struct Run: AsyncParsableCommand {
     @Flag(name: [.customShort("i"), .customLong("stdin")], help: "Forward hako's standard input to the command") var forwardStdin = false
     @Option(name: .long, help: "With --json: bytes of stdout, and of stderr, to keep") var maxOutput: Int = Sandbox.defaultMaxOutput
     @Flag(name: .long, help: "Print guest output to a terminal unfiltered (control sequences included)") var raw = false
-    @Flag(name: [.customShort("t"), .customLong("tty")], help: "Attach this terminal to the command, for an interactive shell. Cursor control passes; clipboard, title and terminal queries are dropped unless --raw.") var tty = false
+    @Flag(name: [.customShort("t"), .customLong("tty")], help: "Attach this terminal to the command, for an interactive shell. Cursor control passes; clipboard, title and terminal queries are dropped unless --raw. Any exit that is not a timeout commits.") var tty = false
     @Argument(parsing: .captureForPassthrough) var command: [String] = ["/bin/sh", "-c", "uname -a"]
 
     func validate() throws {
@@ -142,13 +142,16 @@ struct Run: AsyncParsableCommand {
     }
 
     func run() async throws {
+        let term: Terminal? = tty ? try? Terminal.current : nil
+        let resetBox = UncheckedBox(term)
+        if tty { signal(SIGPIPE, SIG_IGN) }
         // Watchdog: if teardown ever wedges past the deadline, exit anyway. The
         // VM lives in this process, so exiting destroys it.
         if let t = timeout {
             let grace = Double(t) + 30
             Task.detached {
                 try? await Task.sleep(for: .seconds(grace))
-                RawTerminal.restore()
+                resetBox.value?.tryReset()
                 warn("watchdog fired after \(Int(grace))s; exiting")
                 Darwin.exit(124)
             }
@@ -164,12 +167,19 @@ struct Run: AsyncParsableCommand {
                 throw HakoError("-t needs a terminal on stdin and stdout; use -i to forward piped input")
             }
             let argv = command.first == "--" ? Array(command.dropFirst()) : command
+            // Raw mode and signal forwarding start once the VM is up, so Ctrl-C
+            // still interrupts a slow pull or systemd boot.
+            defer { term?.tryReset() }
             r = try await Sandbox.run(
                 spec: try opts.spec(),
                 request: ExecRequest(argv: argv, cwd: cwd, env: env, timeout: timeout),
                 commit: commit, stream: !json, raw: raw,
-                stdin: forwardStdin && !tty ? HandleStream(handle: .standardInput) : nil,
-                terminal: tty ? try Terminal(descriptor: STDIN_FILENO) : nil,
+                stdin: forwardStdin || tty ? HandleStream(handle: .standardInput) : nil,
+                tty: term.map { t in {
+                    HostTerminal.resetOnSignals(t, [SIGQUIT])
+                    try t.setraw()
+                    return try HostTerminal.ttyIO(t)
+                } },
                 maxOutput: maxOutput)
         } catch {
             r = .failure(String(describing: error), totalMs: Int(started.ms))
@@ -188,6 +198,53 @@ struct Run: AsyncParsableCommand {
             if let c = r.committed { warn("committed \(c)") }
         }
         if r.exit != 0 { throw ExitCode(r.exit) }
+    }
+}
+
+/// The host terminal as a guest pty.
+enum HostTerminal {
+    private static let sources = NSLockBox<[DispatchSourceSignal]>([])
+
+    /// Window size changes follow SIGWINCH. SIGINT, SIGTERM and SIGHUP go to the
+    /// guest command instead of killing hako, so closing the window still ends
+    /// the run through a clean stop and can commit.
+    static func ttyIO(_ term: Terminal) throws -> TtyIO {
+        let size = try term.size
+        let winch = AsyncSignalHandler.create(notify: [SIGWINCH])
+        let resizes = AsyncStream<Terminal.Size> { c in
+            let t = Task { for await _ in winch.signals { if let s = try? term.size { c.yield(s) } } }
+            c.onTermination = { _ in t.cancel(); winch.cancel() }
+        }
+        let stop = AsyncSignalHandler.create(notify: [SIGINT, SIGTERM, SIGHUP])
+        let signals = AsyncStream<Int32> { c in
+            let t = Task { for await sig in stop.signals { c.yield(sig) } }
+            c.onTermination = { _ in
+                t.cancel(); stop.cancel()
+                for sig in [SIGINT, SIGTERM, SIGHUP] { signal(sig, SIG_DFL) }
+            }
+        }
+        return TtyIO(size: size, resizes: resizes, signals: signals)
+    }
+
+    /// Runs `handler` on a dispatch queue for each `sig`, for the life of the process.
+    static func onSignal(_ sig: Int32, _ handler: @escaping @Sendable () -> Void) {
+        signal(sig, SIG_IGN)
+        let src = DispatchSource.makeSignalSource(signal: sig, queue: .global())
+        src.setEventHandler(handler: handler)
+        src.resume()
+        sources.withLock { $0.append(src) }
+    }
+
+    /// For signals that are not forwarded: put the terminal back, then die of the signal.
+    static func resetOnSignals(_ term: Terminal, _ signals: [Int32]) {
+        let box = UncheckedBox(term)
+        for sig in signals {
+            onSignal(sig) {
+                box.value.tryReset()
+                signal(sig, SIG_DFL)
+                kill(getpid(), sig)
+            }
+        }
     }
 }
 

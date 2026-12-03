@@ -42,6 +42,12 @@ struct DataStream: ReaderStream {
     }
 }
 
+/// Feeds an async stream to a guest process as its standard input.
+struct ChannelStream: ReaderStream {
+    let data: AsyncStream<Data>
+    func stream() -> AsyncStream<Data> { data }
+}
+
 /// Feeds a host file handle to a guest process as its standard input.
 struct HandleStream: ReaderStream {
     let handle: FileHandle
@@ -56,36 +62,34 @@ struct HandleStream: ReaderStream {
     }
 }
 
-/// Raw mode for the host terminal while a guest process is attached to it
-/// (`hako run -t`). The terminal is put back however hako ends: normally, on an
-/// error, by the timeout watchdog, or by SIGTERM, SIGHUP, SIGINT or SIGQUIT.
-/// A signal is re-raised after the reset, so hako still dies of it.
-enum RawTerminal {
-    private static let saved = NSLockBox<Terminal?>(nil)
-    private static let sources = NSLockBox<[DispatchSourceSignal]>([])
+/// A value set once by whichever side gets there first; `value` waits for it.
+final class Once<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: T?
+    private var done = false
+    private var waiters: [CheckedContinuation<T, Never>] = []
 
-    static func enter(_ term: Terminal) throws {
-        saved.withLock { $0 = term }
-        sources.withLock { list in
-            guard list.isEmpty else { return }
-            for sig in [SIGTERM, SIGHUP, SIGINT, SIGQUIT] {
-                signal(sig, SIG_IGN)
-                let src = DispatchSource.makeSignalSource(signal: sig, queue: .global())
-                src.setEventHandler {
-                    restore()
-                    signal(sig, SIG_DFL)
-                    kill(getpid(), sig)
-                }
-                src.resume()
-                list.append(src)
-            }
+    func resolve(_ v: T) {
+        let ws: [CheckedContinuation<T, Never>] = lock.withLock {
+            guard !done else { return [] }
+            done = true; result = v
+            defer { waiters = [] }
+            return waiters
         }
-        try term.setraw()
+        for w in ws { w.resume(returning: v) }
     }
 
-    /// Puts the terminal back as it was before `enter`. Safe to call at any time, more than once.
-    static func restore() {
-        saved.withLock { $0?.tryReset() }
+    var value: T {
+        get async {
+            await withCheckedContinuation { c in
+                let ready: T? = lock.withLock {
+                    if done { return result }
+                    waiters.append(c)
+                    return nil
+                }
+                if let ready { c.resume(returning: ready) }
+            }
+        }
     }
 }
 

@@ -1,5 +1,4 @@
 import Containerization
-import ContainerizationOS
 import Foundation
 import HakoCore
 
@@ -37,11 +36,11 @@ enum Sandbox {
 
     /// Boot a fresh VM, run one command, tear down. With `stream`, output goes
     /// live to the host's stdout and stderr; otherwise it is captured into the
-    /// result, at most `maxOutput` bytes per stream. With `terminal` (which
-    /// needs `stream`), the command is attached to that terminal.
+    /// result, at most `maxOutput` bytes per stream. With `tty` (which needs
+    /// `stream`), the command gets a pseudo-terminal; the closure runs once the VM is up.
     static func run(
         spec: SandboxSpec, request: ExecRequest, commit: String? = nil, overwriteCommit: Bool = true,
-        stream: Bool, raw: Bool = false, stdin: (any ReaderStream)? = nil, terminal: Terminal? = nil,
+        stream: Bool, raw: Bool = false, stdin: (any ReaderStream)? = nil, tty: (() throws -> TtyIO)? = nil,
         maxOutput: Int = defaultMaxOutput
     ) async throws -> RunResult {
         let total = Clock()
@@ -53,11 +52,12 @@ enum Sandbox {
         result.notes = session.notes
         var outcome: ExecOutcome? = nil
         do {
+            let tty = try tty?()
             outcome = try await session.exec(
                 request,
-                stdout: stream ? HandleWriter(.standardOutput, raw: raw, interactive: terminal != nil) : out,
+                stdout: stream ? HandleWriter(.standardOutput, raw: raw, interactive: tty != nil) : out,
                 stderr: stream ? HandleWriter(.standardError, raw: raw) : err,
-                stdin: stdin, terminal: stream ? terminal : nil)
+                stdin: stdin, tty: tty)
         } catch {
             result.exit = 125
             result.error = String(describing: error)
@@ -67,9 +67,13 @@ enum Sandbox {
             result.timedOut = o.timedOut
             if o.cancelled { result.error = "cancelled" }
         }
-        let clean = outcome.map { $0.exit == 0 && !$0.timedOut && !$0.cancelled } ?? false
+        // An interactive shell exits with its last command's status, not the
+        // session's, so with a tty any exit that was not a timeout commits.
+        // A VM stopped at the hypervisor never unmounted its disk, so it never commits.
+        let dead = await session.dead
+        let clean = !dead && (outcome.map { ($0.exit == 0 || tty != nil) && !$0.timedOut && !$0.cancelled } ?? false)
         if commit != nil && !clean && result.error == nil {
-            result.error = "command exited \(result.exit); not committing"
+            result.error = dead ? "the sandbox stopped answering; not committing" : "command exited \(result.exit); not committing"
         }
         do {
             let report = try await session.stop(commit: clean ? commit : nil, overwrite: overwriteCommit, hurry: !clean)

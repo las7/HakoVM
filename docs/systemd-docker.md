@@ -4,7 +4,7 @@ Three options make a hako VM behave more like an ordinary Linux machine:
 
 | Option | What it does |
 |---|---|
-| `-t` | Attaches your terminal to the command, for an interactive shell (`hako run`) |
+| `-t` | Attaches your terminal to the command, for an interactive shell (`hako run`, `hako exec`) |
 | `--privileged` | Gives every guest process all Linux capabilities (`hako run`, `hako up`) |
 | `--systemd` | Boots systemd as the guest's main process, so `systemctl` and services work; implies `--privileged` (`hako run`, `hako up`) |
 
@@ -23,8 +23,11 @@ hako run -t --mount "$PWD:/work" --cwd /work -- /bin/sh
 - Keys go to the guest, and Ctrl-C goes to the guest command, not to hako.
 - The guest's window size follows your terminal, including resizes.
 - Standard input and output must both be a terminal. For piped input, use `-i`.
+- SIGINT, SIGTERM and SIGHUP sent to hako go to the guest command. After
+  SIGTERM or SIGHUP, hako sends SIGKILL 5 s later if the command is still
+  running. Closing the window therefore ends the run through a clean stop.
 - When hako ends, your terminal is put back as it was. This also happens after
-  a timeout or SIGTERM.
+  a timeout or a signal hako does not forward, such as SIGQUIT.
 - `TERM` in the guest is `xterm-256color` when yours ends in `256color`,
   otherwise `xterm`. Set `--env TERM=...` to choose.
 
@@ -40,9 +43,15 @@ filter first:
 
 `--raw` turns the filter off.
 
-`-t` is for `hako run`. To work interactively in a sandbox that stays up,
-`hako exec -t` is not available yet. Use `hako exec NAME -- CMD` for single
-commands.
+With `-t` and `--commit`, the commit is saved when the session ends in any of
+these ways: `exit`, Ctrl-D, `poweroff` inside the VM, or closing the terminal.
+The shell's exit status does not matter, because it is the status of the last
+command you typed. hako does not commit after `--timeout` expires or if the VM
+does not stop cleanly. It prints the reason instead of `committed NAME`.
+
+To work interactively in a sandbox that stays up, use `hako exec -t NAME`.
+Each `hako exec` starts a new process in the same VM, with its own PID
+namespace. Closing the terminal of a `hako exec -t` stops that command only.
 
 ## All capabilities: `--privileged`
 
@@ -138,7 +147,8 @@ Or in a sandbox that stays up:
 hako up dk --systemd --network --memory 2048 --from u26-systemd
 hako exec dk -- systemctl enable --now docker
 hako exec dk -- docker run --rm hello-world
-hako down dk
+hako exec -t dk -- su - ubuntu                 # a shell; open more in other terminals
+hako down dk --commit u26-systemd              # stop, saving the disk
 ```
 
 Docker 29 runs with the overlayfs storage driver and cgroup v2. To get a root
