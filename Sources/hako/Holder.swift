@@ -305,6 +305,7 @@ actor Holder {
                     var reply: [String: Any] = ["ok": true, "quarantinedSymlinks": r.quarantinedSymlinks, "restoredPaths": r.restoredPaths]
                     if let k = r.kept { reply["kept"] = k }
                     if let c = r.committed { reply["committed"] = c }
+                    if let e = r.commitError { reply["commitError"] = e }
                     out.send(reply)
                 case .failure(let e): out.send(["error": e.message])
                 }
@@ -387,6 +388,7 @@ struct Down: AsyncParsableCommand {
             if let k = reply["kept"] as? String { warn("what was found there is kept in \(k)") }
             for p in reply["quarantinedSymlinks"] as? [String] ?? [] { warn("removed symlink pointing outside the share: \(p)") }
             if let c = reply["committed"] as? String { warn("committed \(c)") }
+            if let e = reply["commitError"] as? String { throw HakoError("the sandbox is destroyed, but the commit was not saved: \(e)") }
         }
     }
 }

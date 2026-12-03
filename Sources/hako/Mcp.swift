@@ -426,7 +426,11 @@ actor McpServer {
         for p in report.restoredPaths { text += "\nprotected path put back: \(p)" }
         if let k = report.kept { info["kept"] = k }
         for p in report.quarantinedSymlinks { text += "\nremoved symlink pointing outside the share: \(p)" }
-        return McpTools.text(text, structured: info)
+        if let e = report.commitError {
+            info["error"] = e
+            text += "\nerror: the commit was not saved: \(e)"
+        }
+        return McpTools.text(text, structured: info, isError: report.commitError != nil)
     }
 
     private func toolList() async -> [String: Any] {

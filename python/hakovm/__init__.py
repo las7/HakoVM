@@ -342,8 +342,11 @@ class Sandbox:
         """Destroy the sandbox. Returns what hako cleaned up in shared directories."""
         if self._stopped:
             return {}
+        # Marked stopped only once the server has destroyed it: a refused stop (a bad
+        # commit name, say) leaves the sandbox running, and __exit__ must try again.
+        result = self._hako._tool("sandbox_stop", {"sandbox_id": self.id, "commit": commit})
         self._stopped = True
-        return self._hako._tool("sandbox_stop", {"sandbox_id": self.id, "commit": commit})
+        return result
 
     def __enter__(self) -> "Sandbox":
         return self

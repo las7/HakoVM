@@ -73,6 +73,10 @@ enum Sandbox {
             result.restoredPaths = report.restoredPaths
             result.kept = report.kept
             result.committed = report.committed
+            if let e = report.commitError {
+                result.error = e
+                if result.exit == 0 { result.exit = 125 }
+            }
         } catch {
             result.error = String(describing: error)
             if result.exit == 0 { result.exit = 125 }
