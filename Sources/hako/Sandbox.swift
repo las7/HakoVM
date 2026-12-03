@@ -23,6 +23,9 @@ struct RunResult: Codable, Sendable {
     var stderrTruncated: Bool = false
     /// Set when hako itself failed. The guest command did not produce this.
     var error: String? = nil
+    /// What hako wants the caller to know: limits of the share protection, clean-up
+    /// done for a hako that died, or clean-up that waits for another sandbox.
+    var notes: [String] = []
 
     static func failure(_ message: String, totalMs: Int = 0) -> RunResult {
         RunResult(exit: 125, totalMs: totalMs, error: message)
@@ -47,6 +50,7 @@ enum Sandbox {
         for n in session.notes { warn(n) }
         let out = BufferWriter(limit: maxOutput), err = BufferWriter(limit: maxOutput)
         var result = RunResult(exit: 0, bootMs: session.bootMs)
+        result.notes = session.notes
         var outcome: ExecOutcome? = nil
         do {
             outcome = try await session.exec(
@@ -73,6 +77,8 @@ enum Sandbox {
             result.restoredPaths = report.restoredPaths
             result.kept = report.kept
             result.committed = report.committed
+            result.notes += report.notes
+            for n in report.notes { warn(n) }
             if let e = report.commitError {
                 result.error = e
                 if result.exit == 0 { result.exit = 125 }

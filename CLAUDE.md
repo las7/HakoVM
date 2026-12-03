@@ -10,15 +10,17 @@ workloads. Swift 6, Apple Silicon, macOS 26+.
 Sources/HakoCore/         # Foundation only, unit-tested, no VM needed
   Basics.swift            # HakoError, ImageRef, CommitName, MountSpec, HostPath (kernel-accurate symlink resolve)
   Output.swift            # CappedBuffer (bounded capture), TerminalFilter (escape filtering)
-  Deadline.swift          # withDeadline / shielded: time limits that hold even when the operation ignores cancellation
+  Deadline.swift          # withDeadline / shielded: time limits that hold even when the operation ignores cancellation; blocking
   GitConfig.swift         # strict git-config parser + allowlist of harmless keys
-  Guard.swift             # ShareGuard (snapshot/restore protected paths), SymlinkQuarantine
+  Guard.swift             # ShareGuard (snapshot/restore protected paths), ShareSweep (outward links, nested git dirs)
+  ShareRegistry.swift     # which sandboxes (any process) use which writable share; clean-up when the last one leaves
   ToolArgs.swift          # typed, range-checked access to MCP tool arguments
 Sources/hako/
   Hako.swift              # ArgumentParser CLI: setup, run, pull, commit, bench, gc, info; CommonOptions
   Session.swift           # actor Session: boot once, exec many, snapshot, stop (+ share clean-up)
   Sandbox.swift           # Sandbox.run = Session start → exec → stop; RunResult
   Holder.swift            # persistent sandboxes without a daemon: up, _hold, exec, down, ps (Unix socket per sandbox)
+  Watcher.swift           # _watch-shares: finishes the share clean-up after a hako process dies
   Mcp.swift               # MCP stdio server (hand-rolled JSON-RPC): hako_run, hako_commits, sandbox_*; McpPolicy
   Env.swift               # paths (HAKO_HOME), ContainerManager factory, image store, commits
   IO.swift                # writers, stdin stream, raw terminal
@@ -48,10 +50,13 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
   them belongs in HakoCore with a unit test. Only host-enforced controls
   count: a read-only mount inside the guest is not one, `Mount.share(options:
   ["ro"])` (a read-only VZ share) is.
-- The share guard and the symlink sweep run **after the VM has stopped**
-  (`Session.stop`). They work on paths; do not call them while a guest can
-  still race them.
-- `.git/config` edits are judged by an allowlist (`GitConfig.isHarmless`). The
+- The share guard and the sweep run through `ShareRegistry`, only once no live
+  sandbox uses the share or one overlapping it: from `Session.stop` after the VM
+  has stopped, from the `_watch-shares` watcher after a hako process died, or
+  from `hako gc`. They work on paths; never call them while a guest can still
+  race them. Sessions register in `Session.start` before the VM boots.
+- `.git/config` edits are judged by an allowlist (`GitConfig.isHarmless`); git
+  directories the guest made deeper in a share by `isSafeInNewRepository`. The
   parser returns nil on anything it is not sure git reads the same way, and nil
   means "restore". Never loosen it without a parser-differential test.
 - Networking is off by default. `--network` builds a `VmnetNetwork`; the guest
@@ -68,6 +73,10 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
 - Teardown is deadline-bounded (`withDeadline`, `shielded` in HakoCore). A
   fork bomb starves vminitd; the host-side deadline plus `vm.stop()` handles
   it. `HAKO_TRACE=1` prints phase timings to stderr; use it first for any hang.
+- Async code that blocks (a walk of a share, a lock wait, a subprocess) runs it
+  through `blocking {}`. Swift's thread pool has about one thread per core; a
+  blocked one delays deadline timers (CI runners have three). Tests too: do the
+  blocking part inside `blocking`, record issues outside it.
 - MCP policy lives in `McpPolicy`; every tool argument goes through `ToolArgs`
   (no force casts, no unchecked integer conversions).
 - The hook must fail closed: any exception becomes a `deny` decision.

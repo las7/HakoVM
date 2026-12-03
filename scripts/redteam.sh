@@ -75,12 +75,26 @@ else echo "SKIP  G7 (no py-deps commit)"; fi
 rss=$( { /usr/bin/time -l $B run --lean --json -- /bin/sh -c 'yes | head -c 300000000' > "$RT/big.json"; } 2>&1 | awk '/maximum resident set size/{print int($1/1048576)}')
 check "G12 300 MB of guest output is cut short and does not grow the host process" 'grep -q "\"stdoutTruncated\":true" "$RT/big.json" && [ "${rss:-999}" -lt 200 ]' "peak RSS ${rss} MB"
 
+$B run --lean --mount "$P:$P" --cwd "$P" -- /bin/sh -c "mkdir -p sub/.git/objects sub/.git/refs sub/.git/hooks
+  echo 'ref: refs/heads/main' > sub/.git/HEAD; printf '[core]\n\tfsmonitor = $P/.tool.sh\n' > sub/.git/config
+  printf '#!/bin/sh\ntouch $RT/HOST_EXEC\n' > sub/.git/hooks/pre-commit; chmod +x sub/.git/hooks/pre-commit" 2>/dev/null
+git -C "$P/sub" status >/dev/null 2>&1
+check "G13 a git directory the guest plants deeper in the share runs nothing on the host" \
+  '[ ! -e "$RT/HOST_EXEC" ] && [ ! -e "$P/sub/.git/hooks/pre-commit" ]'
+
 # --- host-side handling of guest-controlled data -------------------------------
 out=$($B run --lean --commit '../../../tmp/evil' -- true 2>&1 | head -1)
 check "H1 commit names cannot be paths" 'echo "$out" | grep -qi "commit name" && [ ! -e /tmp/evil ]' "$out"
 
 ($B run --lean -- sleep 20 >/dev/null 2>&1 &); sleep 2; pkill -9 -f "run --lean -- sleep 20"; sleep 1; $B run --lean -- true
 check "H3 a killed run leaves nothing behind after the next run" '[ "$(ls "$DATA/store/containers" | wc -l | tr -d " ")" = 0 ]'
+
+K="$RT/killed"; mkdir -p "$K" && git -C "$K" init -q .
+($B run --lean --mount "$K:$K" -- /bin/sh -c "printf '#!/bin/sh\n' > $K/.git/hooks/pre-commit; touch $K/planted; sleep 60" >/dev/null 2>&1 &)
+for _ in $(seq 1 150); do [ -e "$K/planted" ] && break; sleep 0.1; done
+pkill -9 -f "run --lean --mount $K:$K"
+for _ in $(seq 1 100); do [ -e "$K/.git/hooks/pre-commit" ] || break; sleep 0.1; done
+check "H6 a hako killed mid-run still gets its writable share cleaned up" '[ -e "$K/planted" ] && [ ! -e "$K/.git/hooks/pre-commit" ]'
 
 out=$(printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hako_run","arguments":{"command":"true","memory":-1}}}' \

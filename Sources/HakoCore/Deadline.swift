@@ -42,6 +42,22 @@ public func shielded<T: Sendable>(_ seconds: Double, _ op: @escaping @Sendable (
     await Task.detached { await withDeadline(seconds, op) }.value
 }
 
+/// Runs blocking work (a walk of a share, a lock wait, a subprocess) on a GCD
+/// thread. Swift runs every task on a pool of about one thread per core; work
+/// that blocks one of them delays everything else, a deadline's timer included.
+public func blocking<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
+    try await withCheckedThrowingContinuation { c in
+        DispatchQueue.global().async { c.resume(with: Result { try body() }) }
+    }
+}
+
+/// `blocking` for work that cannot fail.
+public func blocking<T: Sendable>(_ body: @escaping @Sendable () -> T) async -> T {
+    await withCheckedContinuation { c in
+        DispatchQueue.global().async { c.resume(returning: body()) }
+    }
+}
+
 /// The first of the operation, the timer and cancellation to finish wins; the
 /// others are cancelled and their results ignored.
 private final class DeadlineRace<T: Sendable>: @unchecked Sendable {
