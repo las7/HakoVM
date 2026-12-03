@@ -15,15 +15,16 @@ Sources/HakoCore/         # Foundation only, unit-tested, no VM needed
   Guard.swift             # ShareGuard (snapshot/restore protected paths), ShareSweep (outward links, nested git dirs)
   ShareRegistry.swift     # which sandboxes (any process) use which writable share; clean-up when the last one leaves
   ToolArgs.swift          # typed, range-checked access to MCP tool arguments
+  TtyControl.swift        # parser for the `exec -t` lines a client sends after its request
 Sources/hako/
-  Hako.swift              # ArgumentParser CLI: setup, run, pull, commit, bench, gc, info; CommonOptions
+  Hako.swift              # ArgumentParser CLI: setup, run, pull, commit, bench, gc, info; CommonOptions; HostTerminal
   Session.swift           # actor Session: boot once, exec many, snapshot, stop (+ share clean-up)
   Sandbox.swift           # Sandbox.run = Session start → exec → stop; RunResult
   Holder.swift            # persistent sandboxes without a daemon: up, _hold, exec, down, ps (Unix socket per sandbox)
   Watcher.swift           # _watch-shares: finishes the share clean-up after a hako process dies
   Mcp.swift               # MCP stdio server (hand-rolled JSON-RPC): hako_run, hako_commits, sandbox_*; McpPolicy
   Env.swift               # paths (HAKO_HOME), ContainerManager factory, image store, commits
-  IO.swift                # writers, stdin stream, raw terminal
+  IO.swift                # writers, stdin streams, Once
 Tests/HakoCoreTests/      # swift test
 python/hakovm/            # stdlib-only client over `hako mcp`; gym.py = Gymnasium-style env
 examples/                 # agent_tools.py, rl_env.py, untrusted_file_triage.py
@@ -68,6 +69,17 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
 - `hako setup` downloads `vmlinux-arm64` from this repo's `kernel-6.12`
   release (the tag is historical: the kernel inside reports 6.18.5) and
   verifies `Env.kernelSHA256`.
+- `-t` passes a `TtyIO` (size, resizes, signals) to `Session.exec`; the guest
+  pty merges stderr into stdout. `run -t` forwards SIGINT/SIGTERM/SIGHUP to the
+  guest (SIGKILL 5 s after SIGHUP/SIGTERM) so a closed window still commits;
+  raw mode and forwarding start only after boot; with a tty any non-timeout exit
+  commits. `exec -t` sends `{"stdin"}`, `{"eof"}` and `{"resize"}` lines after
+  the request on the holder socket, parsed by `TtyControl`; a dropped client
+  cancels the command. A terminating signal hako does not forward resets the
+  terminal and is re-raised (`HostTerminal.resetOnSignals`). Guest output under
+  `-t` goes through `TerminalFilter(interactive: true)`, never raw, unless the
+  user passes `--raw`. `Session.exec` sets `TERM` to `xterm`/`xterm-256color`
+  when the request does not.
 - hako's own failures exit 125 through the `cli {}` wrapper; a timeout is 124.
   `--json` must print exactly one JSON object on every path.
 - Teardown is deadline-bounded (`withDeadline`, `shielded` in HakoCore). A

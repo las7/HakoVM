@@ -8,7 +8,14 @@
   shell. The guest's window size follows yours, Ctrl-C goes to the guest, and
   your terminal is put back however hako ends. Output passes a filter that
   keeps cursor control and drops clipboard writes, titles and terminal queries
-  (`--raw` turns it off).
+  (`--raw` turns it off). SIGINT, SIGTERM and SIGHUP sent to hako go to the
+  guest command, with SIGKILL 5 s after SIGTERM or SIGHUP, so closing the
+  window ends the run through a clean stop. With `--commit`, any exit that is
+  not a timeout commits: a shell exits with the status of the last command
+  typed, not of the session.
+- `hako exec -t` attaches your terminal to a command in a sandbox started with
+  `hako up`; with no command it starts `/bin/sh`. Closing the terminal stops
+  that command only.
 - `--privileged` (run, up): all Linux capabilities in the guest, for example to
   run `dockerd`.
 - `--systemd` (run, up): boots systemd as the guest's main process and waits

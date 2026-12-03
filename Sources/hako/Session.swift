@@ -58,6 +58,14 @@ struct ExecRequest: Sendable {
     var timeout: Int? = nil
 }
 
+/// A pseudo-terminal for one command. The command's output arrives on stdout
+/// only; `resizes` and `signals` are passed on to it while it runs.
+struct TtyIO: Sendable {
+    var size: Terminal.Size
+    var resizes: AsyncStream<Terminal.Size>
+    var signals: AsyncStream<Int32>
+}
+
 struct ExecOutcome: Sendable {
     var exit: Int32
     var timedOut = false
@@ -287,9 +295,10 @@ actor Session {
 
     private func hardStop() async {
         trace("hard stop: vm.stop()")
+        // Set before the await: readers take `dead` to mean the hypervisor stop has begun.
+        dead = true
         let vm = self.vm
         let r: Bounded<Void> = await shielded(5) { try await vm?.stop() }
-        dead = true
         if !(r.finished && vm != nil) { vmStopFailed = true }
         trace("hard stop done: \(r.finished)")
     }
@@ -297,69 +306,82 @@ actor Session {
     /// Runs one command in the VM. Output goes to the given writers as it arrives.
     /// A command that outlives its timeout is killed and reported with exit 124;
     /// if the guest no longer answers, the whole VM is stopped.
-    ///
-    /// With `terminal`, the command gets a pseudo-terminal: it reads keys from
-    /// `terminal`, which is put in raw mode while the command runs, and writes
-    /// its output (stdout and stderr together) to `stdout`. The window size
-    /// follows the host terminal.
-    func exec(_ req: ExecRequest, stdout: any Writer, stderr: any Writer, stdin: (any ReaderStream)? = nil,
-              terminal: Terminal? = nil) async throws -> ExecOutcome {
+    func exec(_ req: ExecRequest, stdout: any Writer, stderr: any Writer, stdin: (any ReaderStream)? = nil, tty: TtyIO? = nil) async throws -> ExecOutcome {
         guard !stopped, !dead else { throw HakoError("sandbox \(id) is no longer running") }
         guard !req.argv.isEmpty else { throw HakoError("no command given") }
         seq += 1; running += 1
         lastUsed = .now
         defer { running -= 1; lastUsed = .now }
         let t = Clock()
-        let caps = spec.allCapabilities
+        let allCaps = spec.allCapabilities, isTty = tty != nil
         let proc = try await container.exec("x\(seq)") { p in
             p.arguments = req.argv
             p.workingDirectory = req.cwd
             p.environmentVariables += req.env
-            if caps { p.capabilities = .allCapabilities }
-            if let terminal {
-                if !req.env.contains(where: { $0.hasPrefix("TERM=") }) {
-                    let host = ProcessInfo.processInfo.environment["TERM"] ?? ""
-                    p.environmentVariables.append(host.hasSuffix("256color") ? "TERM=xterm-256color" : "TERM=xterm")
-                }
-                p.terminal = true
-                p.stdin = terminal
-                p.stdout = stdout
-            } else {
-                p.stdin = stdin
-                p.stdout = stdout
-                p.stderr = stderr
+            if allCaps { p.capabilities = .allCapabilities }
+            if isTty && !req.env.contains(where: { $0.hasPrefix("TERM=") }) {
+                let host = ProcessInfo.processInfo.environment["TERM"] ?? ""
+                p.environmentVariables.append(host.hasSuffix("256color") ? "TERM=xterm-256color" : "TERM=xterm")
             }
-        }
-        var resize: Task<Void, Never>? = nil
-        if let terminal {
-            try RawTerminal.enter(terminal)
-            let winch = AsyncSignalHandler.create(notify: [SIGWINCH])
-            resize = Task {
-                for await _ in winch.signals {
-                    guard let size = try? terminal.size else { continue }
-                    try? await proc.resize(to: size)
-                }
-            }
-        }
-        defer {
-            resize?.cancel()
-            if terminal != nil { RawTerminal.restore() }
+            p.stdin = stdin
+            p.stdout = stdout
+            if isTty { p.terminal = true } else { p.stderr = stderr }
         }
         try await proc.start()
-        if let terminal, let size = try? terminal.size { try? await proc.resize(to: size) }
+        // The wait below can outlive a hard stop: the agent RPC does not always
+        // fail once the VM is gone. The killer settles it instead (nil = hard-stopped).
+        let settle = Once<Bounded<ExitStatus?>?>()
+        var ttyTasks: [Task<Void, Never>] = []
+        if let tty {
+            try? await proc.resize(to: tty.size)
+            ttyTasks = [
+                Task { for await s in tty.resizes { try? await proc.resize(to: s) } },
+                Task {
+                    // A command that ignores hangup or termination must not keep the VM alive
+                    // after its terminal is gone: SIGKILL it after a grace period.
+                    var killer: Task<Void, Never>? = nil
+                    for await sig in tty.signals {
+                        try? await proc.kill(Signal(rawValue: sig))
+                        if (sig == SIGHUP || sig == SIGTERM) && killer == nil {
+                            killer = Task {
+                                guard (try? await Task.sleep(for: .seconds(5))) != nil else { return }
+                                trace("grace expired; SIGKILL")
+                                // A starved guest never answers the kill; then stop the VM itself.
+                                let killed: Bounded<Void> = await shielded(3) { try await proc.kill(.kill) }
+                                if !killed.finished {
+                                    await self.hardStop()
+                                    settle.resolve(nil)
+                                }
+                            }
+                        }
+                    }
+                    killer?.cancel()
+                },
+            ]
+        }
+        defer { ttyTasks.forEach { $0.cancel() } }
         // The agent-side timeout is unreliable when the guest is starved (fork
         // bomb), so enforce the deadline on the host as well.
         let timeout = req.timeout
         let hostDeadline = timeout.map { Double($0) + 1.0 } ?? 1e9
         trace("waiting (timeout \(timeout.map(String.init) ?? "none"))")
-        let waited: Bounded<ExitStatus?> = await withDeadline(hostDeadline) {
-            do {
-                return try await proc.wait(timeoutInSeconds: timeout.map { Int64($0) })
-            } catch let e as ContainerizationError where e.code == .timeout {
-                return nil                                    // the guest agent's own timeout fired
+        let waitTask = Task { () -> Bounded<ExitStatus?> in
+            await withDeadline(hostDeadline) { () -> ExitStatus? in
+                do {
+                    return try await proc.wait(timeoutInSeconds: timeout.map { Int64($0) })
+                } catch let e as ContainerizationError where e.code == .timeout {
+                    return nil                                    // the guest agent's own timeout fired
+                }
             }
         }
+        Task { settle.resolve(await waitTask.value) }
+        let settled = await withTaskCancellationHandler { await settle.value } onCancel: { waitTask.cancel() }
         var out = ExecOutcome(exit: 0, ms: 0)
+        guard let waited = settled else {
+            out.exit = 137
+            out.ms = Int(t.ms)
+            return out
+        }
         switch waited {
         case .done(let st?):
             out.exit = st.exitCode
