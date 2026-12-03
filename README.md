@@ -149,6 +149,7 @@ hako run [opts] -- <cmd...>                 # fresh VM, one command, destroy
 hako up [NAME] [opts]                       # boot a VM that stays up
 hako exec NAME [--cwd D] [--env K=V] [--timeout S] [-i] -- <cmd...>
 hako ps | hako down NAME [--commit C]       # list, destroy (optionally saving the disk)
+hako ls                                     # running sandboxes and commits in one table
 
 # VM options (run, up)
   --image python:3.12-alpine                # any OCI image; short names resolve like Docker

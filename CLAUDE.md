@@ -16,7 +16,7 @@ Sources/HakoCore/         # Foundation only, unit-tested, no VM needed
   ShareRegistry.swift     # which sandboxes (any process) use which writable share; clean-up when the last one leaves
   ToolArgs.swift          # typed, range-checked access to MCP tool arguments
 Sources/hako/
-  Hako.swift              # ArgumentParser CLI: setup, run, pull, commit, bench, gc, info; CommonOptions
+  Hako.swift              # ArgumentParser CLI: setup, run, pull, ls, commit, bench, gc, info; CommonOptions
   Session.swift           # actor Session: boot once, exec many, snapshot, stop (+ share clean-up)
   Sandbox.swift           # Sandbox.run = Session start → exec → stop; RunResult
   Holder.swift            # persistent sandboxes without a daemon: up, _hold, exec, down, ps (Unix socket per sandbox)
