@@ -36,7 +36,7 @@ jobs:
           tar -C pkg -czf "hako-${GITHUB_REF_NAME}-arm64.tar.gz" hako vz.entitlements
           shasum -a 256 "hako-${GITHUB_REF_NAME}-arm64.tar.gz" > "hako-${GITHUB_REF_NAME}-arm64.tar.gz.sha256"
       - name: Attest
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/hako-${{ github.ref_name }}-arm64.tar.gz
       - name: Release
