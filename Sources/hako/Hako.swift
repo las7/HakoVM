@@ -135,6 +135,12 @@ struct Run: AsyncParsableCommand {
     @Flag(name: [.customShort("t"), .customLong("tty")], help: "Attach this terminal to the command, for an interactive shell. Cursor control passes; clipboard, title and terminal queries are dropped unless --raw.") var tty = false
     @Argument(parsing: .captureForPassthrough) var command: [String] = ["/bin/sh", "-c", "uname -a"]
 
+    func validate() throws {
+        // The command takes everything after the options, so `hako run --help`
+        // would otherwise boot a VM to run a program called --help.
+        if command.first == "--help" || command.first == "-h" { throw CleanExit.helpRequest(self) }
+    }
+
     func run() async throws {
         // Watchdog: if teardown ever wedges past the deadline, exit anyway. The
         // VM lives in this process, so exiting destroys it.

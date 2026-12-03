@@ -142,7 +142,12 @@ enum Env {
         let tmp = commitsDir.appending(path: ".\(name).\(UUID().uuidString).tmp")
         defer { try? fm.removeItem(at: tmp) }
         try clone(rootfs, to: tmp)
-        guard rename(tmp.path, dest.path) == 0 else { throw HakoError("could not save commit \(name): \(String(cString: strerror(errno)))") }
+        // The check above is only for a friendly early error: two saves can pass it at
+        // once, so without overwrite the rename itself refuses an existing name.
+        guard renamex_np(tmp.path, dest.path, overwrite ? 0 : UInt32(RENAME_EXCL)) == 0 else {
+            if errno == EEXIST { throw HakoError("a commit named \(name) already exists; pick another name") }
+            throw HakoError("could not save commit \(name): \(String(cString: strerror(errno)))")
+        }
         let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
         try enc.encode(CommitMeta(image: image, sizeInBytes: sizeInBytes, created: Date()))
             .write(to: commitsDir.appending(path: "\(name).json"), options: .atomic)

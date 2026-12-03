@@ -68,6 +68,8 @@ struct StopReport: Sendable {
     /// Directory holding what was found in place of the restored paths.
     var kept: String? = nil
     var committed: String? = nil
+    /// Why the requested commit was not saved. The rest of the report still holds.
+    var commitError: String? = nil
 }
 
 /// One running microVM. Boot it once, run any number of commands in it, stop it.
@@ -386,17 +388,15 @@ actor Session {
             try? "\(g.root)\n".write(toFile: keep + "/SHARE", atomically: true, encoding: .utf8)
         }
 
-        var failure: Error? = nil
         if let name = commit {
             do {
                 try Env.saveCommit(name, rootfs: runfs, image: imageRef, sizeInBytes: sizeInBytes, overwrite: overwrite)
                 report.committed = name
-            } catch { failure = error }
+            } catch { report.commitError = String(describing: error) }
         }
         try? mgr.delete(id)
         try? FileManager.default.removeItem(at: Env.containersDir.appending(path: id))
         trace("stopped")
-        if let failure { throw failure }
         return report
     }
 }
