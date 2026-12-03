@@ -246,11 +246,31 @@ import Testing
         #expect(GitConfig.blockedChanges(from: base, to: base + "\n\u{FEFF}[core]\n") == nil)
         #expect(GitConfig.blockedChanges(from: base, to: base + "\n\u{0C}[core]\n\tfsmonitor = x\n") == nil)
         #expect(GitConfig.blockedChanges(from: base, to: "garbage with no section\n") == nil)
+        #expect(GitConfig.blockedChanges(from: base, to: base + "\nfsmonitor = x\n") != [])
         #expect(GitConfig.blockedChanges(from: base, to: base + "\n[core\n") == nil)
     }
     @Test func removingAKeyTheUserSetIsBlocked() {
         let before = base + "\n[core]\n\thooksPath = /safe\n"
         #expect(GitConfig.blockedChanges(from: before, to: base) == ["core.hookspath"])
+    }
+    @Test func keysCannotHideInHeadersOrComments() {
+        // git ends a header at the first `]` and reads the rest of the line as a key.
+        #expect(GitConfig.blockedChanges(from: base, to: base + "\n[core]fsmonitor=/proj/.x]\n") == ["core.fsmonitor"])
+        // A comment ends at the newline even after a backslash, also on a value line.
+        #expect(GitConfig.blockedChanges(from: base, to: base + "\n[user]\n\tname = x ;\\\n[core] fsmonitor = /proj/.x\n") == ["core.fsmonitor"])
+        // git cuts names at a NUL: this sets core.fsmonitor.
+        #expect(GitConfig.blockedChanges(from: base, to: base + "\n[core \"fsmonitor\0\"]\n\tk = /proj/.x\n") == nil)
+        // Two headers on one line: the second one counts.
+        #expect(GitConfig.blockedChanges(from: base, to: base + "\n[user][core] fsmonitor = x\n") == ["core.fsmonitor"])
+    }
+    @Test func valuesAreReadTheWayGitReadsThem() throws {
+        let c = try #require(GitConfig.parse("[branch \"m\"]\n\tremote = \"origin\" ; note\n\tmerge = refs/heads/m  \n[user]\n\tname = a\\tb\n"))
+        #expect(c["branch.m.remote"] == ["origin"])
+        #expect(c["branch.m.merge"] == ["refs/heads/m"])
+        #expect(c["user.name"] == ["a\tb"])
+        #expect(GitConfig.parse("[user]\n\tname = \"a\n") == nil)          // unclosed quote
+        #expect(GitConfig.parse("[user]\n\tname = a\\q\n") == nil)        // unknown escape
+        #expect(GitConfig.parse("[ core ]\n") == nil)                          // git rejects spaces here
     }
 }
 

@@ -1,67 +1,170 @@
 import Foundation
 
-/// A tolerant reader for git's config file format, used only to decide whether a
-/// guest's edit to `.git/config` is harmless. It does not need to round-trip.
+/// A reader for git's config file format, used only to decide whether a guest's
+/// edit to `.git/config` is harmless. It follows git's own parser (config.c in
+/// git 2.50) byte for byte, and gives up wherever git would report an error.
 public enum GitConfig {
-    /// Parses config text into `section[.subsection].key` → values, keys lowercased
-    /// the way git compares them (section and key case-insensitive, subsection kept).
-    /// Returns nil when the text is not something git would read the same way.
-    public static func parse(_ text: String) -> [String: [String]]? {
+    /// Parses config text into `section[.subsection].key` → values, keys spelled
+    /// the way git compares them (section and key lowercased, subsection kept).
+    /// A key with no `=` has the value "true". Returns nil when git would refuse
+    /// the file, or when hako cannot be sure it reads the file the way git does.
+    public static func parse(_ text: String) -> [String: [String]]? { parse(bytes: Array(text.utf8)) }
+
+    public static func parse(bytes: [UInt8]) -> [String: [String]]? {
+        // git builds key names as C strings, so a NUL inside a subsection cuts the
+        // name short: `[core "fsmonitor\0"] k = x` sets core.fsmonitor.
+        if bytes.contains(0) { return nil }
+        var r = Reader(bytes: bytes)
         var result: [String: [String]] = [:]
-        var section: String? = nil
-        var lines = text.components(separatedBy: "\n")[...]
-        while var line = lines.popFirst() {
-            if line.hasSuffix("\r") { line.removeLast() }
-            var t = line.trimmingCharacters(in: .whitespaces)
-            // Comments end at the newline; a trailing backslash does not extend them.
-            if t.isEmpty || t.hasPrefix("#") || t.hasPrefix(";") { continue }
-            if !t.hasPrefix("[") {
-                // In a value, a trailing backslash continues on the next line.
-                while line.hasSuffix("\\"), !line.hasSuffix("\\\\"), let next = lines.popFirst() {
-                    line.removeLast(); line += next
-                    if line.hasSuffix("\r") { line.removeLast() }
+        var stem: [UInt8] = []           // "section." or "section.subsection."; git allows keys before any section
+        var comment = false
+        var bomMatched = 0, bomOpen = true
+        let bom: [UInt8] = [0xEF, 0xBB, 0xBF]
+        while true {
+            let c = r.next()
+            if bomOpen {
+                if c == bom[bomMatched] {
+                    bomMatched += 1
+                    if bomMatched == bom.count { bomOpen = false }
+                    continue
                 }
-                t = line.trimmingCharacters(in: .whitespaces)
+                if bomMatched > 0 { return nil }  // git refuses a partial byte order mark
+                bomOpen = false
             }
-            if t.hasPrefix("[") {
-                guard let close = t.lastIndex(of: "]") else { return nil }
-                let header = t[t.index(after: t.startIndex)..<close]
-                let rest = t[t.index(after: close)...].trimmingCharacters(in: .whitespaces)
-                if let q = header.firstIndex(of: "\"") {
-                    let name = header[..<q].trimmingCharacters(in: .whitespaces).lowercased()
-                    var sub = String(header[header.index(after: q)...])
-                    guard sub.hasSuffix("\"") else { return nil }
-                    sub.removeLast()
-                    sub = sub.replacingOccurrences(of: "\\\"", with: "\"").replacingOccurrences(of: "\\\\", with: "\\")
-                    guard !name.isEmpty else { return nil }
-                    section = "\(name).\(sub)"
-                } else {
-                    let name = header.trimmingCharacters(in: .whitespaces).lowercased()
-                    guard !name.isEmpty, !name.contains(" ") else { return nil }
-                    section = name
-                }
-                // git allows `[section] key = value` on one line.
-                if !rest.isEmpty && !rest.hasPrefix("#") && !rest.hasPrefix(";") {
-                    guard let s = section, add(rest, to: s, &result) else { return nil }
-                }
+            if c == lf {
+                if r.eof { return result }
+                comment = false
                 continue
             }
-            guard let s = section, add(t, to: s, &result) else { return nil }
+            if comment || isSpace(c) { continue }
+            if c == UInt8(ascii: "#") || c == UInt8(ascii: ";") { comment = true; continue }
+            if c == UInt8(ascii: "[") {
+                guard let name = sectionName(&r), !name.isEmpty else { return nil }
+                stem = name + [UInt8(ascii: ".")]
+                continue
+            }
+            guard isAlpha(c) else { return nil }
+            guard let (key, value) = entry(&r, first: c),
+                  let name = String(validating: stem + key, as: UTF8.self) else { return nil }
+            let v: String
+            if let value {
+                guard let s = String(validating: value, as: UTF8.self) else { return nil }
+                v = s
+            } else {
+                v = "true"
+            }
+            result[name, default: []].append(v)
         }
-        return result
     }
 
-    private static func add(_ entry: String, to section: String, _ result: inout [String: [String]]) -> Bool {
-        let key: String, value: String
-        if let eq = entry.firstIndex(of: "=") {
-            key = entry[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
-            value = entry[entry.index(after: eq)...].trimmingCharacters(in: .whitespaces)
-        } else {
-            key = entry.lowercased(); value = "true"
+    // git's character classes (ctype.c): ASCII only; whitespace is space, tab, CR, LF.
+    private static let lf = UInt8(ascii: "\n")
+    private static func isSpace(_ c: UInt8) -> Bool { c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D }
+    private static func isAlpha(_ c: UInt8) -> Bool { (0x41...0x5A).contains(c) || (0x61...0x7A).contains(c) }
+    private static func isKeyChar(_ c: UInt8) -> Bool { isAlpha(c) || (0x30...0x39).contains(c) || c == UInt8(ascii: "-") }
+    private static func lower(_ c: UInt8) -> UInt8 { (0x41...0x5A).contains(c) ? c + 0x20 : c }
+
+    /// get_next_char: CRLF reads as LF, and the end of the text reads as LF with `eof` set.
+    private struct Reader {
+        let bytes: [UInt8]
+        var i = 0
+        var eof = false
+        mutating func next() -> UInt8 {
+            guard i < bytes.count else { eof = true; return lf }
+            var c = bytes[i]
+            i += 1
+            if c == 0x0D, i < bytes.count, bytes[i] == lf { i += 1; c = lf }
+            return c
         }
-        guard !key.isEmpty, key.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) else { return false }
-        result["\(section).\(key)", default: []].append(value)
-        return true
+    }
+
+    /// get_base_var, after the `[`: `[name]` or `[name "subsection"]`.
+    private static func sectionName(_ r: inout Reader) -> [UInt8]? {
+        var name: [UInt8] = []
+        while true {
+            let c = r.next()
+            if r.eof { return nil }
+            if c == UInt8(ascii: "]") { return name }
+            if isSpace(c) { return subsection(&r, base: name, first: c) }
+            if !isKeyChar(c) && c != UInt8(ascii: ".") { return nil }
+            name.append(lower(c))
+        }
+    }
+
+    /// get_extended_base_var: spaces, a quoted subsection, then `]` straight after.
+    private static func subsection(_ r: inout Reader, base: [UInt8], first: UInt8) -> [UInt8]? {
+        var c = first
+        repeat {
+            if c == lf { return nil }
+            c = r.next()
+        } while isSpace(c)
+        guard c == UInt8(ascii: "\"") else { return nil }
+        var name = base + [UInt8(ascii: ".")]
+        while true {
+            var c = r.next()
+            if c == lf { return nil }
+            if c == UInt8(ascii: "\"") { break }
+            if c == UInt8(ascii: "\\") {
+                c = r.next()
+                if c == lf { return nil }
+            }
+            name.append(c)
+        }
+        return r.next() == UInt8(ascii: "]") ? name : nil
+    }
+
+    /// get_value: the rest of the key name, then nothing (a value of true) or `=` and a value.
+    private static func entry(_ r: inout Reader, first: UInt8) -> ([UInt8], [UInt8]?)? {
+        var key = [lower(first)]
+        var c: UInt8
+        while true {
+            c = r.next()
+            if r.eof || !isKeyChar(c) { break }
+            key.append(lower(c))
+        }
+        while c == UInt8(ascii: " ") || c == UInt8(ascii: "\t") { c = r.next() }
+        if c == lf { return (key, nil) }
+        guard c == UInt8(ascii: "="), let value = value(&r) else { return nil }
+        return (key, value)
+    }
+
+    /// parse_value: quotes, the escapes git knows, `#`/`;` comments outside quotes,
+    /// backslash-newline continuation, leading and trailing blanks dropped.
+    private static func value(_ r: inout Reader) -> [UInt8]? {
+        var out: [UInt8] = []
+        var quote = false, comment = false
+        var trim = 0
+        while true {
+            var c = r.next()
+            if c == lf {
+                if quote { return nil }
+                if trim > 0 { out.removeLast(out.count - trim) }
+                return out
+            }
+            if comment { continue }
+            if isSpace(c) && !quote {
+                if trim == 0 { trim = out.count }
+                if !out.isEmpty { out.append(c) }
+                continue
+            }
+            if !quote && (c == UInt8(ascii: ";") || c == UInt8(ascii: "#")) { comment = true; continue }
+            trim = 0
+            if c == UInt8(ascii: "\\") {
+                c = r.next()
+                switch c {
+                case lf: continue
+                case UInt8(ascii: "t"): c = 0x09
+                case UInt8(ascii: "b"): c = 0x08
+                case UInt8(ascii: "n"): c = lf
+                case UInt8(ascii: "\\"), UInt8(ascii: "\""): break
+                default: return nil
+                }
+                out.append(c)
+                continue
+            }
+            if c == UInt8(ascii: "\"") { quote.toggle(); continue }
+            out.append(c)
+        }
     }
 
     /// Whether a guest may set `key` to `values` in a shared repository's config.
@@ -89,7 +192,11 @@ public enum GitConfig {
     /// The keys a guest changed that it is not allowed to change, or nil when
     /// either text cannot be parsed. Empty means the edit is acceptable.
     public static func blockedChanges(from before: String, to after: String) -> [String]? {
-        guard let a = parse(before), let b = parse(after) else { return nil }
+        blockedChanges(from: Array(before.utf8), to: Array(after.utf8))
+    }
+
+    public static func blockedChanges(from before: [UInt8], to after: [UInt8]) -> [String]? {
+        guard let a = parse(bytes: before), let b = parse(bytes: after) else { return nil }
         return Set(a.keys).union(b.keys)
             .filter { a[$0] != b[$0] && !isHarmless(key: $0, values: b[$0] ?? []) }
             .sorted()
