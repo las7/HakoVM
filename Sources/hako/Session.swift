@@ -150,8 +150,11 @@ actor Session {
         let shares = spec.mounts.filter { !$0.readOnly }.map { ShareRegistry.Share(root: $0.host, protect: spec.protect, extra: spec.extraProtected) }
         let joined = !shares.isEmpty || !(spec.verifyMounts ?? []).isEmpty
         if joined {
-            let r = try ShareRegistry.join(dir: Env.sharesDir.path, session: id, shares: shares,
-                                           outsideLiveShares: spec.verifyMounts ?? [], quarantine: Env.quarantineDir.path)
+            let verify = spec.verifyMounts ?? []
+            let r = try await blocking {
+                try ShareRegistry.join(dir: Env.sharesDir.path, session: id, shares: shares,
+                                       outsideLiveShares: verify, quarantine: Env.quarantineDir.path)
+            }
             notes += r.leftOver + r.notes
             ShareWatcher.ensureStarted()
         }
@@ -218,7 +221,7 @@ actor Session {
             // The shares are open now. A sandbox that started meanwhile with one of the
             // checked paths inside its writable share could have swapped it before the open.
             if let paths = spec.verifyMounts, !paths.isEmpty {
-                try ShareRegistry.verify(dir: Env.sharesDir.path, session: id, outsideLiveShares: paths)
+                try await blocking { try ShareRegistry.verify(dir: Env.sharesDir.path, session: id, outsideLiveShares: paths) }
             }
             // Hypervisor-level handle for a hard stop when the guest agent is unresponsive.
             let vm = try? await container.withVirtualMachineInstance { $0 }
@@ -237,7 +240,7 @@ actor Session {
             }
             try? mgr.delete(id)
             if joined && stopped {
-                let r = ShareRegistry.leave(dir: Env.sharesDir.path, session: id, quarantine: Env.quarantineDir.path)
+                let r = await blocking { ShareRegistry.leave(dir: Env.sharesDir.path, session: id, quarantine: Env.quarantineDir.path) }
                 for p in r.restoredPaths + r.gitControl { warn("protected path put back: \(p)") }
                 for p in r.quarantinedSymlinks { warn("removed symlink pointing outside the share: \(p)") }
                 for n in r.leftOver { warn(n) }
@@ -418,7 +421,8 @@ actor Session {
         // the VM could not be confirmed stopped, the clean-up waits for this process
         // to exit (the share watcher does it then).
         if joinedShares && vmGone {
-            let r = ShareRegistry.leave(dir: Env.sharesDir.path, session: id, quarantine: Env.quarantineDir.path)
+            let sid = id
+            let r = await blocking { ShareRegistry.leave(dir: Env.sharesDir.path, session: sid, quarantine: Env.quarantineDir.path) }
             report.restoredPaths = r.restoredPaths + r.gitControl
             report.quarantinedSymlinks = r.quarantinedSymlinks
             report.kept = r.kept

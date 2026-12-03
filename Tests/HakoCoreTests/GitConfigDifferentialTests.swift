@@ -65,41 +65,51 @@ struct GitConfigDifferentialTests {
         return "hako reads \(ours!) but git reads \(git.map { "\($0)" } ?? "nothing (error)"): \(text.debugDescription)"
     }
 
-    @Test func agreesWithGitOnHandwrittenInputs() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hako-gitcfg-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        var parsedByBoth = 0
-        for text in Self.handwritten {
-            if let problem = try Self.compare(text, in: dir) { Issue.record("\(problem)") }
-            if GitConfig.parse(text) != nil { parsedByBoth += 1 }
+    // The git runs block, so they go off Swift's thread pool (see `blocking`);
+    // issues are recorded back here, where the test's context is.
+    @Test func agreesWithGitOnHandwrittenInputs() async throws {
+        let (problems, parsedByBoth) = try await blocking { () throws -> ([String], Int) in
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hako-gitcfg-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            var problems: [String] = [], parsedByBoth = 0
+            for text in Self.handwritten {
+                if let problem = try Self.compare(text, in: dir) { problems.append(problem) }
+                if GitConfig.parse(text) != nil { parsedByBoth += 1 }
+            }
+            return (problems, parsedByBoth)
         }
+        for p in problems { Issue.record("\(p)") }
         #expect(parsedByBoth > Self.handwritten.count / 3, "most handwritten inputs should parse; otherwise the test proves little")
     }
 
-    @Test func agreesWithGitOnGeneratedInputs() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hako-gitcfg-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
+    @Test func agreesWithGitOnGeneratedInputs() async throws {
         let count = Int(ProcessInfo.processInfo.environment["HAKO_GITCONFIG_FUZZ"] ?? "") ?? 300
-        var state: UInt64 = 0x9E37_79B9_7F4A_7C15
-        func next() -> UInt64 {   // SplitMix64, so failures reproduce
-            state &+= 0x9E37_79B9_7F4A_7C15
-            var z = state
-            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
-            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
-            return z ^ (z >> 31)
-        }
-        var failures = 0, parsedByBoth = 0
-        for _ in 0..<count {
-            var text = ""
-            for _ in 0..<(1 + Int(next() % 14)) { text += Self.pieces[Int(next() % UInt64(Self.pieces.count))] }
-            if let problem = try Self.compare(text, in: dir) {
-                failures += 1
-                if failures <= 10 { Issue.record("\(problem)") }
+        let (problems, failures, parsedByBoth) = try await blocking { () throws -> ([String], Int, Int) in
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hako-gitcfg-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+            func next() -> UInt64 {   // SplitMix64, so failures reproduce
+                state &+= 0x9E37_79B9_7F4A_7C15
+                var z = state
+                z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+                z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+                return z ^ (z >> 31)
             }
-            if GitConfig.parse(text) != nil { parsedByBoth += 1 }
+            var problems: [String] = [], failures = 0, parsedByBoth = 0
+            for _ in 0..<count {
+                var text = ""
+                for _ in 0..<(1 + Int(next() % 14)) { text += Self.pieces[Int(next() % UInt64(Self.pieces.count))] }
+                if let problem = try Self.compare(text, in: dir) {
+                    failures += 1
+                    if failures <= 10 { problems.append(problem) }
+                }
+                if GitConfig.parse(text) != nil { parsedByBoth += 1 }
+            }
+            return (problems, failures, parsedByBoth)
         }
+        for p in problems { Issue.record("\(p)") }
         #expect(failures == 0, "\(failures) of \(count) generated inputs disagree with git")
         #expect(parsedByBoth > count / 20, "too few generated inputs parse for the comparison to mean much")
     }

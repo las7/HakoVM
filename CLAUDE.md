@@ -10,7 +10,7 @@ workloads. Swift 6, Apple Silicon, macOS 26+.
 Sources/HakoCore/         # Foundation only, unit-tested, no VM needed
   Basics.swift            # HakoError, ImageRef, CommitName, MountSpec, HostPath (kernel-accurate symlink resolve)
   Output.swift            # CappedBuffer (bounded capture), TerminalFilter (escape filtering)
-  Deadline.swift          # withDeadline / shielded: time limits that hold even when the operation ignores cancellation
+  Deadline.swift          # withDeadline / shielded: time limits that hold even when the operation ignores cancellation; blocking
   GitConfig.swift         # strict git-config parser + allowlist of harmless keys
   Guard.swift             # ShareGuard (snapshot/restore protected paths), ShareSweep (outward links, nested git dirs)
   ShareRegistry.swift     # which sandboxes (any process) use which writable share; clean-up when the last one leaves
@@ -73,6 +73,10 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
 - Teardown is deadline-bounded (`withDeadline`, `shielded` in HakoCore). A
   fork bomb starves vminitd; the host-side deadline plus `vm.stop()` handles
   it. `HAKO_TRACE=1` prints phase timings to stderr; use it first for any hang.
+- Async code that blocks (a walk of a share, a lock wait, a subprocess) runs it
+  through `blocking {}`. Swift's thread pool has about one thread per core; a
+  blocked one delays deadline timers (CI runners have three). Tests too: do the
+  blocking part inside `blocking`, record issues outside it.
 - MCP policy lives in `McpPolicy`; every tool argument goes through `ToolArgs`
   (no force casts, no unchecked integer conversions).
 - The hook must fail closed: any exception becomes a `deny` decision.

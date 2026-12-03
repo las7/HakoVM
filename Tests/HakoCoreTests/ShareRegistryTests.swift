@@ -219,30 +219,38 @@ private func killOwners(_ dir: String) throws {
     }
 
     @Test(.enabled(if: fm.isExecutableFile(atPath: "/usr/bin/git")))
-    func aCloneMadeDuringTheRunStaysAsGitWroteIt() throws {
+    func aCloneMadeDuringTheRunStaysAsGitWroteIt() async throws {
         let share = try tempDir("share"), keep = try tempDir("keep"), upstream = try tempDir("up")
         defer { [share, keep, upstream].forEach(ShareGuard.forceRemove) }
-        func git(_ args: [String], in dir: String) throws {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-            p.arguments = ["-C", dir] + args
-            p.environment = ["GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "HOME": upstream, "PATH": "/usr/bin:/bin"]
-            p.standardOutput = FileHandle.nullDevice
-            p.standardError = FileHandle.nullDevice
-            try p.run()
-            p.waitUntilExit()
-            try #require(p.terminationStatus == 0, "git \(args)")
+        // git runs block, so they go off Swift's thread pool (see `blocking`).
+        let r = try await blocking { () throws -> (failed: [String], before: String, after: String, found: [String]) in
+            var failed: [String] = []
+            func git(_ args: [String], in dir: String) throws {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+                p.arguments = ["-C", dir] + args
+                p.environment = ["GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "HOME": upstream, "PATH": "/usr/bin:/bin"]
+                p.standardOutput = FileHandle.nullDevice
+                p.standardError = FileHandle.nullDevice
+                try p.run()
+                p.waitUntilExit()
+                if p.terminationStatus != 0 { failed.append("git \(args)") }
+            }
+            try git(["init", "-q", "-b", "main"], in: upstream)
+            try git(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "x"], in: upstream)
+            let since = Date()
+            usleep(20_000)
+            try git(["clone", "-q", upstream, share + "/clone"], in: share)
+            let before = (try? String(contentsOfFile: share + "/clone/.git/config", encoding: .utf8)) ?? ""
+            let found = ShareSweep.run(root: share, changedSince: since, gitControl: .init(skip: [], keepIn: keep)).gitControl
+            let after = (try? String(contentsOfFile: share + "/clone/.git/config", encoding: .utf8)) ?? ""
+            try git(["status", "--short"], in: share + "/clone")
+            return (failed, before, after, found)
         }
-        try git(["init", "-q", "-b", "main"], in: upstream)
-        try git(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "x"], in: upstream)
-        let since = Date()
-        usleep(20_000)
-        try git(["clone", "-q", upstream, share + "/clone"], in: share)
-        let before = try String(contentsOfFile: share + "/clone/.git/config", encoding: .utf8)
-        let r = ShareSweep.run(root: share, changedSince: since, gitControl: .init(skip: [], keepIn: keep))
-        #expect(r.gitControl.isEmpty, "\(r.gitControl)")
-        #expect(try String(contentsOfFile: share + "/clone/.git/config", encoding: .utf8) == before)
-        try git(["status", "--short"], in: share + "/clone")
+        #expect(r.failed.isEmpty, "\(r.failed)")
+        #expect(r.before.contains("[remote \"origin\"]"))
+        #expect(r.found.isEmpty, "\(r.found)")
+        #expect(r.after == r.before)
     }
 
     @Test func newRepositoryAllowlistAndWriter() throws {
