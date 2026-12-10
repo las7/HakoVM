@@ -5,7 +5,7 @@ let package = Package(
     name: "hako",
     platforms: [.macOS("26.0")],
     dependencies: [
-        .package(url: "https://github.com/apple/containerization.git", exact: "0.58.0"),
+        .package(url: "https://github.com/apple/containerization.git", exact: "0.59.0"),
         .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.7.0"),
         .package(url: "https://github.com/apple/swift-log.git", from: "1.10.1"),
     ],
