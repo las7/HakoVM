@@ -156,7 +156,7 @@ hako ls                                     # running sandboxes and commits in o
   --from NAME                               # boot a clone of a commit
   --mount /host/dir:/guest[:ro]             # share a directory (repeatable); :ro is enforced by the host
   --network                                 # give the VM a NAT interface
-  --cpus 2 --memory 1024 --fs-size 2048     # size the VM
+  --cpus 2 --memory 1024 --fs-size 2048     # size the VM; with --from, a larger --fs-size grows the disk
   --lean                                    # minimal guest mounts
   --protect PATH | --no-protect             # add to, or turn off, the share guard
   --privileged                              # all Linux capabilities in the guest (e.g. dockerd)
@@ -170,7 +170,7 @@ hako ls                                     # running sandboxes and commits in o
   -t                                        # attach this terminal: interactive shell
   --max-output BYTES                        # cap on captured stdout and stderr (default 8 MiB)
 
-hako commit ls | save SANDBOX NAME | rm NAME
+hako commit ls | save SANDBOX NAME | rm NAME | resize NAME --size MIB
 hako mcp [--allow-network] [--allow-pull] [--allow-mount-under DIR] ...   # MCP server on stdio
 hako bench [--json]                         # boot / exec / stop timings
 hako gc [--snapshots] [--quarantine]        # remove leftovers and rebuildable caches

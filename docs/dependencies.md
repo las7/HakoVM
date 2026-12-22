@@ -41,6 +41,11 @@ parent, and a run costs only the blocks it writes. `du` will lie to you and
 show the full logical size; `hako commit ls` shows the same. Real usage is the
 delta.
 
+A commit keeps the disk size it was made with. When it fills up, grow it:
+`hako commit resize py-deps --size 8192` grows it in place, and
+`--from py-deps --fs-size 8192` grows only that run's clone. Both need
+e2fsprogs (`hako setup` installs it with Homebrew) and neither shrinks a disk.
+
 This is the right tool for a project's toolchain: language runtime, compilers,
 the big packages that change monthly.
 
