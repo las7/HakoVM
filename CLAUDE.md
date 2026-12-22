@@ -73,6 +73,10 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
 - Teardown is deadline-bounded (`withDeadline`, `shielded` in HakoCore). A
   fork bomb starves vminitd; the host-side deadline plus `vm.stop()` handles
   it. `HAKO_TRACE=1` prints phase timings to stderr; use it first for any hang.
+- `Session.dead` is set when a hard stop begins, not when it ends, and the
+  actor is reentrant. `stop()` therefore waits for `hardStopTask` before it
+  reads `vmStopFailed` and cleans the shares: they are touched only once the
+  VM is gone.
 - Async code that blocks (a walk of a share, a lock wait, a subprocess) runs it
   through `blocking {}`. Swift's thread pool has about one thread per core; a
   blocked one delays deadline timers (CI runners have three). Tests too: do the
