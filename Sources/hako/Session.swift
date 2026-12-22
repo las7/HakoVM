@@ -285,14 +285,22 @@ actor Session {
     /// Set when a hard stop could not confirm the VM is gone.
     private var vmStopFailed = false
 
+    /// The hard stop in flight or finished. `stop()` waits for it before it touches the shares.
+    private var hardStopTask: Task<Void, Never>?
+
     private func hardStop() async {
+        if let inFlight = hardStopTask { await inFlight.value; return }
         trace("hard stop: vm.stop()")
         // Set before the await: the actor is reentrant, and nothing may start on a VM being stopped.
         dead = true
         let vm = self.vm
-        let r: Bounded<Void> = await shielded(5) { try await vm?.stop() }
-        if !(r.finished && vm != nil) { vmStopFailed = true }
-        trace("hard stop done: \(r.finished)")
+        let task = Task {
+            let r: Bounded<Void> = await shielded(5) { try await vm?.stop() }
+            if !(r.finished && vm != nil) { self.vmStopFailed = true }
+            trace("hard stop done: \(r.finished)")
+        }
+        hardStopTask = task
+        await task.value
     }
 
     /// Runs one command in the VM. Output goes to the given writers as it arrives.
@@ -416,6 +424,10 @@ actor Session {
             trace("container.stop finished=\(r.finished)")
             // A stop that failed may have left the VM running.
             if r.value == nil { await hardStop() }
+        } else {
+            // `dead` is set when a hard stop begins. Wait for it to end: the shares
+            // are cleaned only once the VM is gone, or left to the watcher if it is not.
+            await hardStopTask?.value
         }
         let vmGone = !vmStopFailed
         // Clean up the shares once the VM is gone and no other sandbox uses them. If
